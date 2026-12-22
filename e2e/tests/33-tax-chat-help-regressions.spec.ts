@@ -25,7 +25,7 @@ const SUMMARY = {
   year: 2025,
   total_documents: 3,
   total_amount: 200,
-  categories: [{ category: 'Werbungskosten', label: 'Werbungskosten', document_count: 1, total_amount: 200 }],
+  categories: [{ category: 'Werbungskosten', label: 'Werbungskosten', document_count: 1, total_amount: 200, in_total: true }],
   warnings: [],
   non_eur_documents: [
     { id: 'doc-usd', title: 'Software-Lizenz USA', amount: 99, currency: 'USD', document_date: '2025-04-01' },
@@ -104,25 +104,24 @@ test.describe('Chat regressions', () => {
     await expect.poll(() => deletes).toBe(1);
   });
 
-  test('cancelled question explains that the answer may still arrive and offers a reload', async ({ page }) => {
+  test('cancelled question explains that nothing is saved and can be sent again', async ({ page }) => {
     await setupBaseMocks(page);
-    let historyLoads = 0;
-    await page.route('**/api/chat/history*', (route) => {
-      historyLoads += 1;
-      return route.fulfill({ json: { messages: [], total: 0 } });
-    });
+    await page.route('**/api/chat/history*', (route) => route.fulfill({ json: { messages: [], total: 0 } }));
     // Antwort bleibt aus, bis der Nutzer abbricht.
-    await page.route('**/api/chat', () => new Promise(() => {}));
+    const asked: string[] = [];
+    await page.route('**/api/chat', (route) => {
+      asked.push(route.request().postDataJSON().question);
+      return new Promise(() => {});
+    });
     await page.goto('/assistent');
 
     await page.getByLabel('Frage an den Assistenten').fill('Wie viel Strom?');
     await page.getByRole('button', { name: 'Frage abschicken' }).click();
     await page.getByRole('button', { name: 'Anfrage abbrechen' }).click();
 
-    await expect(page.getByText(/kann sie später im Verlauf erscheinen/)).toBeVisible();
-    const before = historyLoads;
-    await page.getByRole('button', { name: 'Verlauf neu laden' }).click();
-    await expect.poll(() => historyLoads).toBe(before + 1);
+    await expect(page.getByText(/Die Antwort wird nicht gespeichert/)).toBeVisible();
+    await page.getByRole('button', { name: 'Frage erneut senden' }).click();
+    await expect.poll(() => asked).toEqual(['Wie viel Strom?', 'Wie viel Strom?']);
   });
 
   test('older messages are loaded with offset', async ({ page }) => {

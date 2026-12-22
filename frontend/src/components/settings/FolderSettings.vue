@@ -88,11 +88,17 @@ function normalizeField(field) {
   folderSettings.value[field] = normalizePath(folderSettings.value[field])
 }
 
+// Ohne geladene Werte ist Speichern gesperrt: leere Felder bedeuten fürs Backend
+// "Standard" und setzten eigene Ordner zurück.
+const loadState = ref('loading') // 'loading' | 'ready' | 'error'
+
 async function loadFolderSettings() {
+  loadState.value = 'loading'
   try {
     folderSettings.value = { ...folderSettings.value, ...(await getSystemSettings()) }
+    loadState.value = 'ready'
   } catch {
-    // ignore
+    loadState.value = 'error'
   }
 }
 
@@ -113,7 +119,7 @@ function buildPayload() {
 }
 
 async function saveFolderSettings() {
-  if (savingFolders.value) return  // kein zweiter, ueberlappender Speichervorgang
+  if (savingFolders.value || loadState.value !== 'ready') return  // kein zweiter, ueberlappender Speichervorgang
   PATH_FIELDS.forEach(normalizeField)
   if (intervalError.value) {
     notify.error(intervalError.value)
@@ -208,7 +214,12 @@ onMounted(() => {
 <template>
   <div class="card">
     <h2 class="text-lg font-semibold text-gray-900 mb-4">Ordner</h2>
-    <div class="space-y-4">
+    <p v-if="loadState === 'error'" class="mb-4 text-sm text-red-600" role="alert">
+      Einstellungen konnten nicht geladen werden.
+      <button type="button" class="underline" @click="loadFolderSettings">Erneut versuchen</button>
+    </p>
+    <!-- Bis die Werte geladen sind gesperrt: sonst überschreibt die Antwort schon Getipptes. -->
+    <fieldset class="min-w-0 space-y-4" :disabled="loadState !== 'ready'">
       <!-- Tipp: Pfad kopieren -->
       <div class="rounded-lg bg-blue-50 border border-blue-200 p-3 flex items-start gap-2">
         <svg class="w-4 h-4 text-blue-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
@@ -420,6 +431,6 @@ onMounted(() => {
           Auf Standard zurücksetzen
         </button>
       </div>
-    </div>
+    </fieldset>
   </div>
 </template>

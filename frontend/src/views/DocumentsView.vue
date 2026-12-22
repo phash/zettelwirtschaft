@@ -97,6 +97,8 @@ filtersFromQuery = false
 // Liste setzen (schnelles Filtern/Blaettern ueberholt langsame Antworten).
 let loadRequestId = 0
 
+const listError = ref(false)
+
 async function loadDocuments() {
   const requestId = ++loadRequestId
   loading.value = true
@@ -117,8 +119,10 @@ async function loadDocuments() {
     if (requestId !== loadRequestId) return  // veraltet
     documents.value = data.items
     total.value = data.total
+    listError.value = false
   } catch {
     if (requestId !== loadRequestId) return
+    listError.value = true
     notify.error('Dokumente konnten nicht geladen werden.')
   } finally {
     if (requestId === loadRequestId) loading.value = false
@@ -413,6 +417,11 @@ onMounted(() => {
       <div class="h-8 w-8 animate-spin rounded-full border-4 border-primary-200 border-t-primary-600"></div>
     </div>
 
+    <div v-else-if="listError" class="card py-12 text-center" role="alert">
+      <p class="text-gray-600">Die Dokumentliste konnte nicht geladen werden.</p>
+      <button type="button" class="btn-primary mt-4" @click="loadDocuments">Erneut versuchen</button>
+    </div>
+
     <!-- Mobile: gestapelte Karten -->
     <div v-else-if="!isDesktop" class="space-y-2" data-testid="documents-cards">
       <div v-if="documents.length === 0" class="card py-12 text-center text-sm text-gray-400">
@@ -475,17 +484,17 @@ onMounted(() => {
               />
             </th>
             <th class="px-4 py-3 w-10"><span class="sr-only">Dateityp</span></th>
-            <th class="px-4 py-3 cursor-pointer hover:text-gray-700" :aria-sort="ariaSort('title')" @click="toggleSort('title')">
-              Titel{{ sortIcon('title') }}
+            <th class="px-4 py-3" :aria-sort="ariaSort('title')">
+              <button type="button" class="w-full text-left font-medium uppercase hover:text-gray-700" @click="toggleSort('title')">Titel{{ sortIcon('title') }}</button>
             </th>
-            <th class="px-4 py-3 cursor-pointer hover:text-gray-700" :aria-sort="ariaSort('document_type')" @click="toggleSort('document_type')">
-              Typ{{ sortIcon('document_type') }}
+            <th class="px-4 py-3" :aria-sort="ariaSort('document_type')">
+              <button type="button" class="w-full text-left font-medium uppercase hover:text-gray-700" @click="toggleSort('document_type')">Typ{{ sortIcon('document_type') }}</button>
             </th>
-            <th class="px-4 py-3 cursor-pointer hover:text-gray-700" :aria-sort="ariaSort('document_date')" @click="toggleSort('document_date')">
-              Datum{{ sortIcon('document_date') }}
+            <th class="px-4 py-3" :aria-sort="ariaSort('document_date')">
+              <button type="button" class="w-full text-left font-medium uppercase hover:text-gray-700" @click="toggleSort('document_date')">Datum{{ sortIcon('document_date') }}</button>
             </th>
-            <th class="px-4 py-3 cursor-pointer hover:text-gray-700" :aria-sort="ariaSort('amount')" @click="toggleSort('amount')">
-              Betrag{{ sortIcon('amount') }}
+            <th class="px-4 py-3" :aria-sort="ariaSort('amount')">
+              <button type="button" class="w-full text-left font-medium uppercase hover:text-gray-700" @click="toggleSort('amount')">Betrag{{ sortIcon('amount') }}</button>
             </th>
             <th class="px-4 py-3">Steuer</th>
             <th class="hidden px-4 py-3 lg:table-cell">Aussteller</th>

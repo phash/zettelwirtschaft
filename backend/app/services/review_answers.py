@@ -16,11 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.date_utils import parse_date_lenient
 from app.core.normalize import document_type_from_label, enum_value
+from app.core.review_questions import ANSWER_BOOLEAN, ANSWER_CONFIRM
 from app.models.document import Document, DocumentType
 from app.models.filing_scope import FilingScope
+from app.models.review_question import ReviewQuestion
 from app.services.correction_service import record_correction
 from app.services.filing_scope_service import create_scope, find_scope_by_name
-from app.services.tax_year import ensure_tax_year
+from app.services.tax_year import ensure_tax_year, follow_date_change
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +129,9 @@ async def apply_answer(
         parsed = parse_date_lenient(answer)
         if parsed is None:
             raise AnswerError(f"„{answer}“ ist kein gültiges Datum (Beispiel: 15.01.2024).")
+        old_date = doc.document_date
         _set(doc, outcome, "document_date", parsed)
+        await follow_date_change(session, doc, old_date)
 
     elif field_name == "document_type":
         _set(doc, outcome, "document_type", parse_document_type(answer))
@@ -146,6 +150,44 @@ async def apply_answer(
         logger.info("Rueckfrage zu unbekanntem Feld '%s' — nur als beantwortet markiert", field_name)
 
     return outcome
+
+
+async def answer_review_question(
+    session: AsyncSession, doc: Document, question: ReviewQuestion, answer: str, confirmed: bool | None,
+) -> tuple[AnswerOutcome, str]:
+    """Wendet eine Antwort an und liefert den Text, der als Antwort gespeichert wird.
+
+    Ja/Nein-Fragen (#23): "Ja" bestaetigt den erkannten Wert, "Nein" verlangt die
+    richtige Angabe. ``confirmed=None``: getippte Antwort — ein blosses "ja"/"nein"
+    zaehlt dann ebenso und wird nie als Feldwert ("Aussteller: Ja") uebernommen.
+
+    Raises:
+        AnswerError: Antwort passt nicht — nichts wurde geaendert.
+    """
+    mode, field_name = question.answer_mode, question.target_field
+    if confirmed is not None and mode not in (ANSWER_CONFIRM, ANSWER_BOOLEAN):
+        raise AnswerError("Diese Frage lässt sich nicht mit Ja oder Nein beantworten.")
+
+    if mode == ANSWER_BOOLEAN and confirmed is not None:
+        answer = "Ja" if confirmed else "Nein"
+    elif mode == ANSWER_CONFIRM:
+        typed = answer.strip().lower()
+        if confirmed is None and typed in _YES | _NO and field_name != "filing_scope":
+            confirmed, answer = typed in _YES, ""
+        if confirmed:
+            if field_name == "filing_scope":
+                outcome = await apply_answer(session, doc, field_name, "Ja", question.suggested_answers)
+                return outcome, "Ja"
+            if field_name and getattr(doc, field_name) in (None, ""):
+                raise AnswerError("Zu diesem Feld ist kein Wert erkannt. Bitte „Nein“ wählen und den Wert eingeben.")
+            return AnswerOutcome(), "Ja"
+        if confirmed is False:
+            if not answer:
+                raise AnswerError("Bitte angeben, was stattdessen richtig ist.")
+            outcome = await apply_answer(session, doc, field_name, answer, question.suggested_answers)
+            return outcome, f"Nein: {answer}"
+
+    return await apply_answer(session, doc, field_name, answer, question.suggested_answers), answer
 
 
 def _suggested_new_scope(suggested_answers: str | None) -> str | None:

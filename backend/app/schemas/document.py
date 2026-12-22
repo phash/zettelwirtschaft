@@ -49,6 +49,9 @@ class ReviewQuestionResponse(BaseModel):
     answer: str | None = None
     field_affected: str | None = None
     suggested_answers: str | None = None
+    # text | confirm ("Ja" genuegt, "Nein" braucht Text) | boolean — core/review_questions.py
+    answer_mode: str = "text"
+    target_field: str | None = None
     is_answered: bool
     priority: int = 0
     created_at: datetime

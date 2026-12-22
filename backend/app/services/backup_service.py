@@ -1,6 +1,7 @@
 """Backup-Service: Datenbank (+ optional Dokumente) als ZIP sichern."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,15 +37,33 @@ class BackupSpaceError(OSError):
     """Nicht genug freier Speicher fuer das Backup (+ Reserve)."""
 
 
+def _document_dirs(settings: Settings) -> list[tuple[str, Path]]:
+    """(ZIP-Ordner, Quelle) eines Voll-Backups: Archiv, aufzuteilende Stapel und
+    noch nicht archivierte Uploads — auf alle drei verweist die Datenbank."""
+    return [
+        ("documents", Path(settings.ARCHIVE_DIR)),
+        ("split", settings.split_dir),
+        ("uploads", Path(settings.UPLOAD_DIR)),
+    ]
+
+
+def _files_to_backup(settings: Settings) -> Iterator[tuple[Path, str]]:
+    for name, root in _document_dirs(settings):
+        if root.exists():
+            for file_path in root.rglob("*"):
+                if file_path.is_file():
+                    yield file_path, f"{name}/{file_path.relative_to(root).as_posix()}"
+
+
 def _estimated_backup_bytes(settings: Settings, include_documents: bool) -> int:
-    """Obergrenze der ZIP-Groesse: DB + (bei Voll-Backup) alle Archivdateien.
+    """Obergrenze der ZIP-Groesse: DB + (bei Voll-Backup) alle Dokumentdateien.
     ZIP_DEFLATED komprimiert PDFs/Bilder kaum — unkomprimierte Summe ist die
     ehrliche Schaetzung."""
     total = settings.sqlite_db_path.stat().st_size
     if include_documents:
-        archive_dir = Path(settings.ARCHIVE_DIR)
-        if archive_dir.exists():
-            total += sum(f.stat().st_size for f in archive_dir.rglob("*") if f.is_file())
+        for file_path, _ in _files_to_backup(settings):
+            with contextlib.suppress(FileNotFoundError):
+                total += file_path.stat().st_size
     return total
 
 
@@ -117,17 +137,17 @@ def create_backup(
         partial_path = target_dir / f"{PARTIAL_PREFIX}{filename}"
 
         try:
-            with zipfile.ZipFile(partial_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            # strict_timestamps=False: Dateien mit Datum vor 1980 (Scanner ohne Uhr)
+            # liessen sonst jedes Voll-Backup scheitern.
+            with zipfile.ZipFile(partial_path, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
                 _write_database(zf, db_file)
                 # .env/config.toml werden NICHT ins Backup aufgenommen (enthalten
                 # Secrets wie PIN_CODE, EMAIL_ENCRYPTION_KEY).
                 if include_documents:
-                    archive_dir = Path(settings.ARCHIVE_DIR)
-                    if archive_dir.exists():
-                        for file_path in archive_dir.rglob("*"):
-                            if file_path.is_file():
-                                arcname = f"documents/{file_path.relative_to(archive_dir).as_posix()}"
-                                zf.write(file_path, arcname)
+                    for file_path, arcname in _files_to_backup(settings):
+                        # Uploads und Stapel verschwinden, sobald der Worker sie verarbeitet hat.
+                        with contextlib.suppress(FileNotFoundError):
+                            zf.write(file_path, arcname)
             os.replace(partial_path, backup_path)
         except BaseException:
             partial_path.unlink(missing_ok=True)

@@ -110,6 +110,32 @@ class TestUndoAuto:
             await _undo(test_session_factory, fast_settings, batch)
         assert (await _batch(test_session_factory, batch.id)).status == SplitBatchStatus.DONE
 
+    @pytest.mark.parametrize("applied, blocked", [([], False), (["amount"], True)])
+    async def test_accepted_reanalysis_blocks(
+        self, fast_settings, test_session_factory, tmp_path, ocr_mock, applied, blocked,
+    ):
+        _, batch, _ = await _split_done(fast_settings, test_session_factory, tmp_path)
+        part = (await _parts(test_session_factory, batch.id))[0]
+        async with test_session_factory() as session:
+            session.add(AuditLog(
+                document_id=part.id, action=AuditAction.REANALYZED, details=json.dumps({"applied": applied}),
+            ))
+            await session.commit()
+            assert bool(await split_service.undo_blocker(session, batch)) is blocked
+
+    async def test_part_that_was_split_again_blocks(self, fast_settings, test_session_factory, tmp_path, ocr_mock):
+        _, batch, _ = await _split_done(fast_settings, test_session_factory, tmp_path)
+        part = (await _parts(test_session_factory, batch.id))[0]
+        async with test_session_factory() as session:
+            session.add(SplitBatch(
+                origin=SplitOrigin.MANUAL, status=SplitBatchStatus.DONE, source_document_id=part.id,
+                job_source=JobSource.SPLIT_REQUEST,
+                original_filename="teil.pdf", file_path="x.pdf", file_hash="0" * 64, page_count=2,
+            ))
+            (await session.get(Document, part.id)).status = DocumentStatus.DELETED
+            await session.commit()
+            assert "weiter aufgeteilt" in await split_service.undo_blocker(session, batch)
+
     @pytest.mark.parametrize("action", [AuditAction.UPDATED, AuditAction.TAG_ADDED, AuditAction.TAG_REMOVED])
     async def test_every_user_edit_blocks(self, fast_settings, test_session_factory, tmp_path, ocr_mock, action):
         _, batch, _ = await _split_done(fast_settings, test_session_factory, tmp_path, parts=([1, 2, 3, 4],))

@@ -220,6 +220,21 @@ class TestDetectionStage:
             assert job.error_code == JOB_ERROR_DUPLICATE
             assert "bereits aufgeteilt" in job.error_message
 
+    async def test_reimport_after_deleting_all_parts_is_allowed(
+        self, fast_settings, test_session_factory, tmp_path, ocr_mock,
+    ):
+        pdf = make_pdf(tmp_path / "s.pdf", 2)
+        _, batch = await _detect(fast_settings, test_session_factory, pdf)
+        await _run_until(
+            test_session_factory, fast_settings, await _confirm(test_session_factory, fast_settings, batch, [[1], [2]]),
+        )
+        async with test_session_factory() as session:
+            assert await split_service.find_split_duplicate(session, batch.file_hash, exclude_batch_id=None) is not None
+            for doc in await split_service.active_part_documents(session, batch.id):
+                doc.status = DocumentStatus.DELETED
+            await session.commit()
+            assert await split_service.find_split_duplicate(session, batch.file_hash, exclude_batch_id=None) is None
+
     async def test_part_duplicate_counts_as_done(self, fast_settings, test_session_factory, tmp_path, ocr_mock):
         _, batch = await _detect(fast_settings, test_session_factory, make_pdf(tmp_path / "s.pdf", 2))
         job_ids = await _confirm(test_session_factory, fast_settings, batch, [[1], [2]])

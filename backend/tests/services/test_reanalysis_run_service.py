@@ -745,3 +745,12 @@ async def test_set_run_status_rejects_finished_run(db_session, test_session_fact
                 await set_run_status(session, run.id, action)
         with pytest.raises(LookupError):
             await set_run_status(session, "gibt-es-nicht", "pause")
+
+
+async def test_run_shows_model_after_change_and_restart(db_session, test_session_factory, settings, fake_proposal):
+    doc = await _doc(db_session)
+    run = await _start(test_session_factory, settings, [doc.id])
+    changed = settings.model_copy(update={"OLLAMA_MODEL": "neues-modell"})
+    assert await process_next_item(test_session_factory, changed)
+    async with test_session_factory() as session:
+        assert (await session.get(ReanalysisRun, run.id)).model == "neues-modell"

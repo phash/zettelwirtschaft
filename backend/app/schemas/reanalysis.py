@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 # Deutsche Anzeigenamen der Vorschlagsfelder (Schluessel = PROPOSAL_FIELDS).
 FIELD_LABELS: dict[str, str] = {
@@ -40,11 +40,15 @@ class FieldChangeResponse(BaseModel):
     # Steuerjahr/Garantie bei geaendertem Datum: Wert, falls das Datum abgelehnt
     # wird ({"new": ...}), oder {"unchanged": true} (dann keine Aenderung).
     without_new_date: dict | None = None
+    # Bisher gefuellt, in der neuen Analyse leer: nicht vorausgewaehlt, die
+    # Sammel-Uebernahme behaelt den alten Wert.
+    loses_value: bool = False
 
 
 class ProposalResponse(BaseModel):
     document_id: str
     document_title: str
+    currency: str | None = None
     model: str
     with_ocr: bool
     ocr_note: str | None = None
@@ -57,6 +61,8 @@ class ProposalListResponse(BaseModel):
     total: int
     # Anzahl Vorschlaege je Feld (ohne reine Text-Felder Titel/Zusammenfassung).
     field_counts: dict[str, int]
+    # Neuester Treffer: als ``created_until`` der Sammel-Aktionen zuruecksenden.
+    newest_created_at: datetime | None = None
 
 
 class ApplyRequest(BaseModel):
@@ -69,6 +75,8 @@ class BulkProposalRequest(BaseModel):
     """``field=None``: alle sichtbaren Vorschlaege; sonst nur die mit diesem Feld."""
 
     field: str | None = None
+    # Waehrend eines Massenlaufs danach entstandene Vorschlaege bleiben offen.
+    created_until: AwareDatetime | None = None
 
 
 # --- Massenlauf -----------------------------------------------------------------

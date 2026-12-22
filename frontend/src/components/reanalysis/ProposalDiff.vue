@@ -3,6 +3,7 @@
 // Häkchen. Der Aufrufer führt apply/discard aus (Backend: /api/reanalysis).
 import { computed, ref, watch } from 'vue'
 import { typeLabels } from '../../constants/documentTypes'
+import { taxCategoryLabels } from '../../constants/taxCategories'
 import { formatAmount, formatDate } from '../../utils/formatters'
 
 const props = defineProps({
@@ -13,7 +14,7 @@ const props = defineProps({
   blockedReason: { type: String, default: null },
 })
 
-// apply: fields = string[] (Auswahl) oder null (alles übernehmen)
+// apply: fields = string[] (Auswahl) oder null (alle Änderungen angehakt)
 const emit = defineEmits(['apply', 'discard'])
 
 const EMPTY = '—'
@@ -22,17 +23,19 @@ const changes = computed(() => props.proposal.changes ?? [])
 const selected = ref(new Set())
 const openPreviews = ref(new Set())
 
-// Standard: alle Änderungen angehakt (auch bei einem neuen Vorschlag).
+// Standard: alle Änderungen angehakt (auch bei einem neuen Vorschlag) — außer
+// die neue Analyse hat nichts erkannt und würde einen vorhandenen Wert leeren.
 watch(
   () => props.proposal,
   () => {
-    selected.value = new Set(changes.value.map((c) => c.field))
+    selected.value = new Set(changes.value.filter((c) => !c.loses_value).map((c) => c.field))
     openPreviews.value = new Set()
   },
   { immediate: true },
 )
 
 const hasSelection = computed(() => selected.value.size > 0)
+const allSelected = computed(() => selected.value.size === changes.value.length)
 const locked = computed(() => props.busy || !!props.blockedReason)
 const discardedWorse = computed(() => props.proposal.ocr_note === 'discarded_worse')
 
@@ -89,7 +92,8 @@ function display(field, value) {
   switch (field) {
     case 'document_type': return typeLabels[value] || String(value)
     case 'document_date': return formatDate(value)
-    case 'amount': return formatAmount(value)
+    case 'amount': return formatAmount(value, props.proposal.currency)
+    case 'tax_category': return taxCategoryLabels[value] || String(value)
     case 'tax_relevant': return value ? 'Ja' : 'Nein'
     case 'filing_scope_id': return value.name || EMPTY
     case 'tags': return value.join(', ')
@@ -110,6 +114,10 @@ function ocrLabel(change) {
 }
 
 function applySelection() {
+  if (allSelected.value) {
+    emit('apply', null)
+    return
+  }
   // Reihenfolge des Vorschlags beibehalten.
   emit('apply', changes.value.map((c) => c.field).filter((f) => selected.value.has(f)))
 }
@@ -165,6 +173,11 @@ function applySelection() {
                     class="block text-xs text-amber-700"
                     :data-testid="`proposal-date-note-${change.field}`"
                   >{{ dateNote(change) }}</span>
+                  <span
+                    v-if="change.loses_value"
+                    class="block text-xs text-amber-700"
+                    :data-testid="`proposal-loss-note-${change.field}`"
+                  >Neue Analyse hat hier nichts erkannt. Nur anhaken, wenn der bisherige Wert falsch ist.</span>
                 </td>
               </template>
               <td class="py-2 text-center">
@@ -208,17 +221,10 @@ function applySelection() {
       <button
         v-if="changes.length"
         type="button"
-        class="btn-secondary"
+        class="btn-primary"
         :disabled="locked || !hasSelection"
         @click="applySelection"
-      >Auswahl übernehmen</button>
-      <button
-        v-if="changes.length"
-        type="button"
-        class="btn-primary"
-        :disabled="locked"
-        @click="emit('apply', null)"
-      >Alles übernehmen</button>
+      >{{ allSelected ? 'Alles übernehmen' : 'Auswahl übernehmen' }}</button>
     </div>
   </section>
 </template>

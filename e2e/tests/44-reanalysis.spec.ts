@@ -104,6 +104,50 @@ test.describe('Neu analysieren am Dokument', () => {
     await expect(page.getByLabel('Aussteller')).toHaveValue('Stadtwerke München GmbH');
   });
 
+  test('detail: nicht erkannte Werte sind abgewählt und werden erklärt', async ({ page }) => {
+    await page.route(`**/api/documents/${DOC.id}`, (route) =>
+      route.request().method() === 'GET' ? route.fulfill({ json: { ...DOC, has_proposal: true } }) : route.fallback(),
+    );
+    await page.route(`**/api/reanalysis/proposals/${DOC.id}`, (route) => route.fulfill({ json: makeMockProposal({
+      changes: [
+        { field: 'issuer', label: 'Aussteller', old: 'A', new: 'B' },
+        { field: 'amount', label: 'Betrag', old: '89.50', new: null, loses_value: true },
+      ],
+    }) }));
+    const bodies: ApplyRequest[] = [];
+    await page.route(`**/api/reanalysis/proposals/${DOC.id}/apply`, (route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({ json: DOC });
+    });
+    await page.goto(DOC_URL);
+    const diff = page.getByTestId('proposal-diff');
+    await expect(diff.getByRole('checkbox', { name: 'Betrag übernehmen' })).not.toBeChecked();
+    await expect(diff.getByTestId('proposal-loss-note-amount')).toContainText('nichts erkannt');
+    await diff.getByRole('button', { name: 'Auswahl übernehmen' }).click();
+    await expect.poll(() => bodies).toEqual([{ fields: ['issuer'] }]);
+  });
+
+  test('detail: verspätete Antwort nach dem Verlassen leitet nicht um', async ({ page }) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(`**/api/documents/${DOC.id}`, (route) =>
+      route.request().method() === 'GET' ? route.fulfill({ json: { ...DOC, has_proposal: true } }) : route.fallback(),
+    );
+    await page.route(`**/api/reanalysis/proposals/${DOC.id}`, (route) => route.fulfill({ json: makeMockProposal() }));
+    await page.route(`**/api/reanalysis/proposals/${DOC.id}/apply`, async (route) => {
+      await gate;
+      await route.fulfill({ json: DOC });
+    });
+    await page.goto(DOC_URL);
+    await page.getByRole('button', { name: 'Alles übernehmen' }).click();
+    await page.evaluate(() => { history.pushState({}, '', '/hilfe'); dispatchEvent(new PopStateEvent('popstate', { state: {} })); });
+    await expect(page).toHaveURL(/\/hilfe/);
+    release();
+    await expect(page.getByText('Änderungen übernommen.')).toBeVisible();
+    await expect(page.getByText(/Dokument nicht gefunden/)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/hilfe/);
+  });
+
   test('detail: Alles übernehmen sendet fields=null, Verwerfen verwirft', async ({ page }) => {
     let current: DocumentResponse & Record<string, unknown> = { ...DOC, has_proposal: true };
     await page.route(`**/api/documents/${DOC.id}`, (route) =>
@@ -191,7 +235,7 @@ test.describe('Neu analysieren am Dokument', () => {
 
     await page.goto(DOC_URL);
     const diff = page.getByTestId('proposal-diff');
-    const buttons = ['Auswahl übernehmen', 'Alles übernehmen', 'Verwerfen'].map((name) => diff.getByRole('button', { name }));
+    const buttons = ['Alles übernehmen', 'Verwerfen'].map((name) => diff.getByRole('button', { name }));
     for (const button of buttons) await expect(button).toBeEnabled();
     await expect(diff.getByTestId('proposal-blocked')).toHaveCount(0);
 
@@ -351,6 +395,8 @@ test.describe('Vorhandener Vorschlag in der Prüfung', () => {
 
 test.describe('Änderungsvorschläge auf der Prüfen-Seite', () => {
   const PROPOSALS_URL = /\/api\/reanalysis\/proposals(\?.*)?$/;
+  // Sammel-Aktionen gelten nur für Vorschläge, die beim Bestätigen schon da waren.
+  const NEWEST = '2026-10-24T08:00:00Z';
   const FIELD_COUNTS = { amount: 2, issuer: 2, document_date: 1 };
 
   function proposalList(total = 2): ProposalListResponse {
@@ -365,6 +411,7 @@ test.describe('Änderungsvorschläge auf der Prüfen-Seite', () => {
       ].slice(0, total),
       total,
       field_counts: FIELD_COUNTS,
+      newest_created_at: NEWEST,
     };
   }
 
@@ -418,7 +465,7 @@ test.describe('Änderungsvorschläge auf der Prüfen-Seite', () => {
       return route.fulfill({ status: 202, json: makeMockTask({ id: 'task-all', kind: 'reanalysis_apply_all', key: 'global' }) });
     });
     await mockBackgroundTaskPolling(page, 'task-all', [
-      { kind: 'reanalysis_apply_all', key: 'global', status: 'SUCCEEDED', result: { applied: 1, conflicts: 1, errors: 0 } },
+      { kind: 'reanalysis_apply_all', key: 'global', status: 'SUCCEEDED', result: { applied: 1, conflicts: 1, errors: 0, undecided: 1 } },
     ]);
     await page.goto('/pruefen?tab=vorschlaege');
 
@@ -428,8 +475,8 @@ test.describe('Änderungsvorschläge auf der Prüfen-Seite', () => {
     expect(bodies).toEqual([]);
     await dialog.getByRole('button', { name: 'Alle übernehmen' }).click();
 
-    await expect.poll(() => bodies).toEqual([{ field: null }]);
-    await expect(page.getByText('1 übernommen, 1 mit Konflikt')).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => bodies).toEqual([{ field: null, created_until: NEWEST }]);
+    await expect(page.getByText('1 übernommen, 1 mit Konflikt, 1 offen (bitte einzeln entscheiden)')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByText('Keine offenen Änderungsvorschläge.')).toBeVisible();
   });
 
@@ -445,7 +492,7 @@ test.describe('Änderungsvorschläge auf der Prüfen-Seite', () => {
     await page.getByLabel('Feld').selectOption({ label: 'Betrag (2)' });
     await page.getByRole('button', { name: 'Alle verwerfen (2)' }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Alle verwerfen' }).click();
-    await expect.poll(() => bodies).toEqual([{ field: 'amount' }]);
+    await expect.poll(() => bodies).toEqual([{ field: 'amount', created_until: NEWEST }]);
     await expect(page.getByText('2 Vorschläge verworfen.')).toBeVisible();
   });
 
@@ -663,6 +710,21 @@ test.describe('Massenlauf in der Dokumentliste', () => {
     const polls = state.polls;
     await page.clock.runFor(POLL_MS * 3);
     expect(state.polls).toBe(polls);
+  });
+
+  test('liste: fehlgeschlagene Dokumente erneut versuchen', async ({ page }) => {
+    await mockCurrentRun(page, makeMockRun({
+      id: 'run-alt', status: 'DONE', total: 4, done: 4, failed: 2, finished_at: new Date().toISOString(),
+    }));
+    let retries = 0;
+    await page.route('**/api/reanalysis/runs/run-alt/retry-failed', (route) => {
+      retries += 1;
+      return route.fulfill({ status: 201, json: makeMockRun({ id: 'run-neu', status: 'RUNNING', total: 2, done: 0 }) });
+    });
+    await page.goto('/dokumente');
+    await page.getByRole('button', { name: 'Fehlgeschlagene erneut versuchen' }).click();
+    await expect(page.getByTestId('reanalysis-run-status')).toContainText('Neu-Analyse: 0 von 2');
+    expect(retries).toBe(1);
   });
 
   test('liste: wartet auf KI wird angezeigt', async ({ page }) => {

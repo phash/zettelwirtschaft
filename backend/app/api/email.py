@@ -3,7 +3,7 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -11,6 +11,7 @@ from app.database import get_db, get_session_factory
 from app.models.email_account import EmailAccount, ScheduleType
 from app.models.filing_scope import FilingScope
 from app.models.processed_email import EmailStatus, ProcessedEmail
+from app.models.split_batch import SplitBatch
 from app.schemas.background_task import TaskResponse
 from app.schemas.email import (
     CRON_REQUIRED_MESSAGE,
@@ -164,6 +165,11 @@ async def update_account(
 @router.delete("/accounts/{account_id}", status_code=204)
 async def delete_account(account_id: int, db: AsyncSession = Depends(get_db, scope="function")):
     account = await _get_account_or_404(db, account_id)
+    # split_batches.email_account_id ist bewusst ohne FK, und SQLite vergibt IDs neu:
+    # wartende Stapel landeten sonst beim naechsten angelegten Konto.
+    await db.execute(
+        update(SplitBatch).where(SplitBatch.email_account_id == account_id).values(email_account_id=None)
+    )
     await db.delete(account)
     await db.flush()
 

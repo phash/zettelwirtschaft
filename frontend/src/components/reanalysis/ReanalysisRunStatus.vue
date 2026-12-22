@@ -4,7 +4,7 @@
 // (RUNNING/PAUSED/WAITING_AI); beendete Läufe bleiben 24 h sichtbar.
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import ConfirmDialog from '../common/ConfirmDialog.vue'
-import { getCurrentReanalysisRun, setReanalysisRunStatus } from '../../services/api'
+import { getCurrentReanalysisRun, retryFailedReanalysisRun, setReanalysisRunStatus } from '../../services/api'
 import { useNotificationStore } from '../../stores/notifications'
 import { apiErrorMessage } from '../../utils/apiErrors'
 
@@ -65,13 +65,16 @@ watch(isActive, (active) => {
 onMounted(refresh)
 onUnmounted(stopTimer)
 
-async function act(action) {
+const act = (action) => change((id) => setReanalysisRunStatus(id, action), 'Der Lauf konnte nicht geändert werden.')
+const retryFailed = () => change(retryFailedReanalysisRun, 'Der Lauf konnte nicht gestartet werden.')
+
+async function change(request, errorText) {
   if (!run.value || busy.value) return
   busy.value = true
   try {
-    setRun(await setReanalysisRunStatus(run.value.id, action))
+    setRun(await request(run.value.id))
   } catch (e) {
-    notify.error(apiErrorMessage(e, 'Der Lauf konnte nicht geändert werden.'))
+    notify.error(apiErrorMessage(e, errorText))
     await refresh()
   } finally {
     busy.value = false
@@ -142,9 +145,18 @@ defineExpose({ setRun, refresh })
       <div class="flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-gray-900">
           <span class="font-medium">{{ run.status === 'CANCELLED' ? 'Neu-Analyse abgebrochen' : 'Neu-Analyse abgeschlossen' }}:</span>
-          {{ run.done }} von {{ run.total }} bearbeitet, {{ run.proposed }} mit Vorschlag, {{ run.unchanged }} unverändert<template v-if="run.failed > 0">, {{ run.failed }} fehlgeschlagen</template>
+          {{ run.done }} von {{ run.total }} bearbeitet, {{ run.proposed }} mit Vorschlag, {{ run.unchanged }} unverändert<template v-if="run.failed > 0">, {{ run.failed }} fehlgeschlagen</template><template v-if="run.skipped > 0">, {{ run.skipped }} übersprungen</template>
         </p>
-        <router-link v-if="run.proposed > 0" to="/pruefen?tab=vorschlaege" class="btn-primary !py-1.5 text-xs">Vorschläge prüfen</router-link>
+        <div class="flex gap-2">
+          <button
+            v-if="run.failed > 0"
+            type="button"
+            class="btn-secondary !py-1.5 text-xs"
+            :disabled="busy"
+            @click="retryFailed"
+          >Fehlgeschlagene erneut versuchen</button>
+          <router-link v-if="run.proposed > 0" to="/pruefen?tab=vorschlaege" class="btn-primary !py-1.5 text-xs">Vorschläge prüfen</router-link>
+        </div>
       </div>
       <details v-if="run.failures && run.failures.length" class="text-sm text-gray-700">
         <summary class="cursor-pointer">Fehler anzeigen</summary>

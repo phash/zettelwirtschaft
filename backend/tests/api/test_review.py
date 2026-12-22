@@ -1135,3 +1135,86 @@ class TestAmountWithSpaces:
 
         detail = await client.get(f"/api/review/documents/{doc.id}")
         assert detail.json()["confident_fields"]["amount"] == 1250.5
+
+
+# =========================================================================
+# Ja/Nein-Fragen (#23)
+# =========================================================================
+
+
+@pytest.mark.asyncio
+class TestYesNoQuestions:
+    async def _ask(self, db: AsyncSession, question: str, doc_values: dict | None = None, **overrides):
+        doc = await _create_doc(db, await _create_scope(db), **{"issuer": "ACME", **(doc_values or {})})
+        q = await _create_question(db, doc, **{"question": question, "field_affected": None, **overrides})
+        await db.commit()
+        return doc.id, f"/api/review/questions/{q.id}/answer"
+
+    async def _state(self, client, doc_id: str) -> tuple[dict, dict]:
+        data = (await client.get(f"/api/review/documents/{doc_id}")).json()
+        return data["confident_fields"], data["questions"][0]
+
+    @pytest.mark.parametrize("payload", [{"confirmed": True}, {"answer": "ja"}])
+    async def test_yes_is_enough_and_keeps_the_value(self, client, db_session: AsyncSession, payload):
+        doc_id, url = await self._ask(db_session, "Ist der Absender 'ACME' korrekt?", field_affected="issuer")
+        _, question = await self._state(client, doc_id)
+        assert (question["answer_mode"], question["target_field"]) == ("confirm", "issuer")
+
+        resp = await client.post(url, json=payload)
+        assert resp.status_code == 200, resp.text
+        fields, question = await self._state(client, doc_id)
+        assert fields["issuer"] == "ACME"  # frueher: "ja"
+        assert (question["is_answered"], question["answer"]) == (True, "Ja")
+
+    @pytest.mark.parametrize("payload", [{"confirmed": False}, {"confirmed": False, "answer": "  "}, {"answer": "Nein"}])
+    async def test_no_requires_text(self, client, db_session: AsyncSession, payload):
+        doc_id, url = await self._ask(db_session, "Ist der Absender 'ACME' korrekt?")
+        assert (await client.post(url, json=payload)).status_code == 422
+        assert (await self._state(client, doc_id))[1]["is_answered"] is False
+
+    async def test_no_with_text_corrects_the_field(self, client, db_session: AsyncSession):
+        doc_id, url = await self._ask(db_session, "Ist der Absender 'ACME' korrekt?")
+        resp = await client.post(url, json={"confirmed": False, "answer": "Beispiel GmbH"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["field_updated"] is True
+        fields, question = await self._state(client, doc_id)
+        assert fields["issuer"] == "Beispiel GmbH"
+        assert question["answer"] == "Nein: Beispiel GmbH"
+
+    async def test_no_with_invalid_amount_stays_open(self, client, db_session: AsyncSession):
+        doc_id, url = await self._ask(db_session, "Ist der Betrag korrekt?", {"amount": 10})
+        assert (await client.post(url, json={"confirmed": False, "answer": "viel"})).status_code == 422
+        assert (await self._state(client, doc_id))[1]["is_answered"] is False
+
+    async def test_yes_without_recognized_value_is_rejected(self, client, db_session: AsyncSession):
+        _, url = await self._ask(db_session, "Ist der Absender korrekt?", {"issuer": None})
+        assert (await client.post(url, json={"confirmed": True})).status_code == 422
+
+    async def test_note_without_field(self, client, db_session: AsyncSession):
+        doc_id, url = await self._ask(db_session, "Sind die erkannten Daten korrekt?")
+        resp = await client.post(url, json={"confirmed": False, "answer": "Absender fehlt"})
+        assert resp.json()["field_updated"] is False
+        assert (await self._state(client, doc_id))[1]["answer"] == "Nein: Absender fehlt"
+
+    async def test_boolean_no_needs_no_text(self, client, db_session: AsyncSession):
+        doc_id, url = await self._ask(db_session, "Ist das Dokument steuerrelevant?", {"tax_relevant": True})
+        assert (await client.post(url, json={"confirmed": False})).status_code == 200
+        assert (await self._state(client, doc_id))[0]["tax_relevant"] is False
+
+    async def test_scope_suggestion(self, client, db_session: AsyncSession):
+        doc_id, url = await self._ask(
+            db_session, "Die KI schlägt einen neuen Ablagebereich 'Verein' vor. Soll dieser erstellt werden?",
+            field_affected="filing_scope", suggested_answers="NEU: Verein|Privat",
+        )
+        assert (await client.post(url, json={"confirmed": False})).status_code == 422
+        assert (await client.post(url, json={"confirmed": True})).status_code == 200
+        assert (await self._state(client, doc_id))[0]["filing_scope"] == "Verein"
+
+    async def test_text_question_rejects_confirmed(self, client, db_session: AsyncSession):
+        _, url = await self._ask(db_session, "Wie hoch ist der Betrag?", field_affected="amount")
+        assert (await client.post(url, json={"confirmed": True})).status_code == 422
+
+    async def test_document_response_contains_mode(self, client, db_session: AsyncSession):
+        doc_id, _ = await self._ask(db_session, "Ist der Absender korrekt?")
+        question = (await client.get(f"/api/documents/{doc_id}")).json()["review_questions"][0]
+        assert (question["answer_mode"], question["target_field"]) == ("confirm", "issuer")

@@ -38,7 +38,8 @@ test.describe('Search', () => {
     await page.goto('/suche');
     await searchInput(page).fill('Stromrechnung');
 
-    const params = await nextSearch(page, () => page.getByRole('button', { name: 'Suchen', exact: true }).click());
+    const params = await nextSearch(page, () => page.getByRole('button', { name: 'Suchen', exact: true }).click(),
+      (p) => p.has('q'));  // nicht die Anfrage vom Öffnen der Seite
     expect(params.get('q')).toBe('Stromrechnung');
 
     for (const result of MOCK_SEARCH_RESULTS.results) {

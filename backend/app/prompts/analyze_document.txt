@@ -17,7 +17,7 @@ Antworte ausschliesslich mit einem JSON-Objekt im folgenden Format:
   "tags": ["schlagwort1", "schlagwort2"],
   "summary": "Kurze Zusammenfassung des Dokumentinhalts in 1-2 Saetzen",
   "tax_relevant": true/false,
-  "tax_category": "Werbungskosten | Sonderausgaben | Aussergewoehnliche_Belastungen | Handwerkerleistungen | Haushaltsnahe_Dienstleistungen | Vorsorgeaufwendungen | Keine (nur wenn tax_relevant=true, sonst null)",
+  "tax_category": "Werbungskosten | Sonderausgaben | Aussergewoehnliche_Belastungen | Handwerkerleistungen | Haushaltsnahe_Dienstleistungen | Vorsorgeaufwendungen | Kinderbetreuung | Spenden | Energetische_Sanierung | Vermietung | Betriebsausgaben | Einkuenfte | Kapitalertraege | Keine (nur wenn tax_relevant=true, sonst null)",
   "tax_year": JJJJ (Steuerjahr als Zahl, in der Regel das Jahr des Dokumentdatums; nur wenn tax_relevant=true, sonst null),
   "warranty_info": {
     "has_warranty": true/false,
@@ -37,7 +37,22 @@ Wichtige Regeln:
 - Setze "needs_review" auf true, wenn du dir bei wichtigen Feldern unsicher bist, und gib dann eine entsprechend niedrige confidence an.
 - Formuliere "review_questions" als konkrete Fragen an den Benutzer, z.B. "Ist der Absender 'Firma XYZ GmbH' korrekt?"
 - Bei Kaufbelegen (RECHNUNG, QUITTUNG, KAUFVERTRAG): Pruefe immer auf Garantie-Informationen.
-- Steuerrelevanz: Handwerker-Rechnungen, Arzt-Rechnungen und Versicherungen sind typischerweise steuerrelevant. Lohnabrechnungen sind immer steuerrelevant (Werbungskosten).
+- Steuerrelevanz: Handwerker-Rechnungen, Arzt-Rechnungen und Versicherungen sind typischerweise steuerrelevant.
+- Steuerkategorien (tax_category):
+  - Einkuenfte: Lohnabrechnung, Lohnsteuerbescheinigung, Rentenbescheid, Elterngeld, Arbeitslosengeld, Krankengeld (immer steuerrelevant, nie Werbungskosten)
+  - Kapitalertraege: Steuerbescheinigung einer Bank, Zins- und Dividendenabrechnung
+  - Werbungskosten: beruflich veranlasste Kosten von Arbeitnehmern (Arbeitsmittel, Fachliteratur, Fortbildung, Fahrtkosten)
+  - Betriebsausgaben: Kosten einer eigenen selbstaendigen Taetigkeit oder Praxis
+  - Vermietung: Kosten einer selbst vermieteten Immobilie
+  - Vorsorgeaufwendungen: Kranken-, Pflege-, Renten-, Haftpflicht-, Unfall-, Lebensversicherung
+  - Aussergewoehnliche_Belastungen: Arzt, Zahnarzt, Medikamente, Brille, Pflege, Bestattung
+  - Handwerkerleistungen: Reparatur, Wartung, Renovierung im eigenen Haushalt, Schornsteinfeger
+  - Haushaltsnahe_Dienstleistungen: Reinigung, Gartenpflege, Winterdienst, Nebenkostenabrechnung
+  - Energetische_Sanierung: Daemmung, neue Fenster, Heizungstausch am selbst bewohnten Haus
+  - Kinderbetreuung: Kita, Tagesmutter, Hort
+  - Spenden: Zuwendungsbestaetigung, Spendenquittung, Mitgliedsbeitrag einer gemeinnuetzigen Organisation oder Partei
+  - Sonderausgaben: Kirchensteuer, Schulgeld, Unterhalt, eigene Erstausbildung
+  - Keine: steuerlich wichtig, aber in keiner anderen Kategorie (z.B. Steuerbescheid)
 - Tags sollen allgemeine Kategorien sein (z.B. "elektronik", "haushalt", "gesundheit", "auto", "versicherung").
 - Wenn der Text sehr schlecht lesbar ist, setze confidence entsprechend niedrig und needs_review auf true.
 - Ablagebereich (filing_scope): Ordne das Dokument einem der folgenden Ablagebereiche zu. Nutze die Schluesselwoerter zur Zuordnung. Wenn kein bestehender Bereich passt, kannst du einen neuen Bereichsnamen vorschlagen (setze filing_scope auf den vorgeschlagenen Namen und filing_scope_confidence auf 0.4). Wenn du dir unsicher bist, setze filing_scope auf null und filing_scope_confidence auf 0.0.

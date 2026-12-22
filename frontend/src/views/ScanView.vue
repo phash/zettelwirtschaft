@@ -203,11 +203,7 @@ function handleFileSelect(event) {
 }
 
 onMounted(() => {
-  if (navigator.mediaDevices?.getUserMedia) {
-    startCamera()
-  } else {
-    cameraError.value = 'Kamera wird in diesem Browser nicht unterstützt.'
-  }
+  startCamera()  // prüft HTTPS und Browser-Unterstützung selbst
 })
 
 onUnmounted(() => {

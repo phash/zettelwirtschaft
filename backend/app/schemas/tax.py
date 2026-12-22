@@ -18,6 +18,8 @@ class TaxCategorySummary(BaseModel):
     document_count: int
     # Summe nur der EUR-Belege (Fremdwaehrungen stehen in non_eur_documents)
     total_amount: Decimal
+    # False: Einnahmen-Nachweis, zaehlt nicht zu TaxYearSummary.total_amount
+    in_total: bool = True
 
     @field_serializer("total_amount")
     def _ser_total(self, v):
@@ -40,7 +42,7 @@ class NonEurDocument(BaseModel):
 class TaxYearSummary(BaseModel):
     year: int
     total_documents: int
-    # Summe nur der EUR-Belege — Fremdwaehrungen werden nicht umgerechnet.
+    # Summe der EUR-Belege ohne Einnahmen — Fremdwaehrungen werden nicht umgerechnet.
     total_amount: Decimal
     categories: list[TaxCategorySummary]
     non_eur_documents: list[NonEurDocument] = []

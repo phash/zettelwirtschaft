@@ -44,7 +44,7 @@ from pathlib import Path
 
 from cryptography.fernet import InvalidToken
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
@@ -328,9 +328,8 @@ def parse_email_message(raw_bytes: bytes) -> dict:
                 text_chars += len(text)
                 (plain_parts if content_type == "text/plain" else html_parts).append(text)
 
-    if plain_parts:
-        body = "\n".join(plain_parts)
-    else:
+    body = "\n".join(plain_parts)
+    if not body.strip():  # leerer Textteil neben dem eigentlichen HTML-Inhalt
         body = "\n\n".join(_html_to_text(h) for h in html_parts)
     # Body wird ggf. als Dokumenttext (ocr_text) gespeichert — begrenzen.
     body = body[:_MAX_BODY_CHARS]
@@ -932,8 +931,11 @@ async def _store_failed_record(
     message_id: str,
     parsed: dict | None,
     reason: str,
-) -> None:
-    """T16: FAILED-Eintrag, damit die Mail nicht bei jedem Lauf neu LLM-Calls erzeugt."""
+) -> bool:
+    """T16: FAILED-Eintrag, damit die Mail nicht bei jedem Lauf neu LLM-Calls erzeugt.
+
+    False: nicht gespeichert — die Mail darf dann nicht abgelegt werden.
+    """
     try:
         async with session_factory() as session:
             session.add(ProcessedEmail(
@@ -951,6 +953,32 @@ async def _store_failed_record(
         logger.info("FAILED-Eintrag fuer %s existiert bereits", message_id)
     except Exception:
         logger.exception("Konnte FAILED-Eintrag nicht speichern")
+        return False
+    return True
+
+
+async def _notify_failed_mail(session_factory: SessionFactory, parsed: dict | None) -> None:
+    """Endgueltig gescheiterte Mail in der Glocke melden (sie wird abgelegt)."""
+    subject = (parsed or {}).get("subject") or "(kein Betreff)"
+    sender = (parsed or {}).get("sender") or "unbekannt"
+    try:
+        async with session_factory() as session:
+            notify_system(
+                session, "E-Mail nicht verarbeitet",
+                f"„{subject}“ von {sender} konnte nicht verarbeitet werden. "
+                "Anhänge bitte manuell hochladen.",
+            )
+            await session.commit()
+    except Exception:
+        logger.exception("Hinweis fuer fehlgeschlagene E-Mail konnte nicht gespeichert werden")
+
+
+# Voruebergehende Fehler (Platte voll, Datenbank gesperrt): die Mail bleibt
+# ungelesen im Posteingang und wird beim naechsten Abruf erneut versucht. Die
+# Zaehlung lebt nur im Speicher — nach einem Neustart beginnt sie neu.
+_TRANSIENT_ERRORS = (OSError, OperationalError)
+_MAX_TRANSIENT_ATTEMPTS = 5
+_transient_attempts: dict[tuple[int, str], int] = {}
 
 
 async def _process_email(
@@ -961,7 +989,8 @@ async def _process_email(
 ) -> str:
     """Verarbeitet eine Mail in eigener kurzer Transaktion.
 
-    Returns: "relevant" | "irrelevant" | "skipped" | "failed".
+    Returns: "relevant" | "irrelevant" | "skipped" | "failed" | "retry"
+    (gescheitert, bleibt fuer den naechsten Abruf im Posteingang).
     """
     parsed: dict | None = None
     written_paths: list[Path] = []
@@ -1003,6 +1032,15 @@ async def _process_email(
                 )
                 if job_ids:
                     outcome, status = "relevant", EmailStatus.RELEVANT
+                    if skip_reasons:
+                        missing = "Nicht importiert: " + "; ".join(skip_reasons)
+                        reason = f"{reason} — {missing}"[:_MAX_REASON_LEN]
+                        notify_system(
+                            session,
+                            "E-Mail nur teilweise importiert",
+                            f"„{parsed['subject'] or '(kein Betreff)'}“ von "
+                            f"{parsed['sender'] or 'unbekannt'}: {missing}"[:1000],
+                        )
                 else:
                     # Relevant, aber nichts Archivierbares -> nicht stillschweigend
                     # als RELEVANT verbuchen, sondern sichtbar als FAILED.
@@ -1030,6 +1068,7 @@ async def _process_email(
             ))
             await session.commit()  # T16: pro E-Mail committen (inkl. der Jobs)
             committed = True
+        _transient_attempts.pop((account_id, parsed["message_id"]), None)
         return outcome
 
     except Exception as e:
@@ -1041,12 +1080,22 @@ async def _process_email(
         # R-06 (Re-Review): parsed wiederverwenden statt re-parsen. Wenn
         # parse_email_message selbst gecrasht ist, stabilen Surrogat nutzen.
         message_id = parsed["message_id"] if parsed else _surrogate_message_id(raw)
-        await _store_failed_record(
+        key = (account_id, message_id)
+        if isinstance(e, _TRANSIENT_ERRORS):
+            attempts = _transient_attempts.get(key, 0) + 1
+            if attempts < _MAX_TRANSIENT_ATTEMPTS:
+                _transient_attempts[key] = attempts
+                return "retry"
+        stored = await _store_failed_record(
             session_factory, account_id, message_id, parsed,
             # SEC-DATA-05: relevance_reason geht per /history an den Client —
             # kein str(e) (Pfade, SQL), Details nur im Log.
             f"Verarbeitung fehlgeschlagen ({type(e).__name__}) — Details im Server-Log.",
         )
+        if not stored:
+            return "retry"  # ohne Eintrag abgelegt waere die Mail spurlos verschwunden
+        _transient_attempts.pop(key, None)
+        await _notify_failed_mail(session_factory, parsed)
         return "failed"
     except BaseException:
         # Abbruch (CancelledError beim Herunterfahren): wie upload_service keine
@@ -1061,9 +1110,10 @@ async def _record_oversized(
     account_id: int,
     message: _OversizedMessage,
     limit_bytes: int,
-) -> None:
+) -> bool:
     """FH-05: Zu grosse Mail sichtbar als FAILED verbuchen (+ Hinweis), statt
-    sie zu laden. Sie wird danach wie jede FAILED-Mail abgelegt."""
+    sie zu laden. Sie wird danach wie jede FAILED-Mail abgelegt —
+    ausser der Eintrag liess sich nicht speichern (``False``)."""
     try:
         parsed = parse_email_message(message.header)
         message_id = parsed["message_id"]
@@ -1082,8 +1132,9 @@ async def _record_oversized(
             )
         )
         if existing.first() is not None:
-            return
-    await _store_failed_record(session_factory, account_id, message_id, parsed, reason)
+            return True
+    if not await _store_failed_record(session_factory, account_id, message_id, parsed, reason):
+        return False
     try:
         async with session_factory() as session:
             subject = (parsed or {}).get("subject") or "(kein Betreff)"
@@ -1092,6 +1143,7 @@ async def _record_oversized(
             await session.commit()
     except Exception:
         logger.exception("Hinweis fuer zu grosse E-Mail konnte nicht gespeichert werden")
+    return True
 
 
 async def fetch_emails_for_account(
@@ -1153,14 +1205,20 @@ async def fetch_emails_for_account(
             "E-Mail UID %r von %s zu gross (%d Bytes) — nicht geladen",
             message.uid, snapshot.name, message.size,
         )
-        await _record_oversized(session_factory, account_id, message, limit_bytes)
+        stored = await _record_oversized(session_factory, account_id, message, limit_bytes)
         stats["failed"] += 1
-        processed_uids.append(message.uid)  # wie jede FAILED-Mail ablegen
+        if stored:
+            processed_uids.append(message.uid)  # wie jede FAILED-Mail ablegen
 
+    retry_later = 0
     count = len(batch.messages)
     for index, (uid, raw) in enumerate(batch.messages, start=1):
         await _progress(10 + int(80 * (index - 1) / count), f"E-Mail {index} von {count} wird geprüft …")
         outcome = await _process_email(raw, account_id, session_factory, settings)
+        if outcome == "retry":
+            stats["failed"] += 1
+            retry_later += 1
+            continue
         stats[outcome] += 1
         # R-06: auch FAILED/Duplikate ablegen — sonst bleiben sie UNSEEN und
         # erzeugen bei jedem Lauf erneut Arbeit.
@@ -1170,6 +1228,8 @@ async def fetch_emails_for_account(
     problems: list[str] = []
     if stats["failed"]:
         problems.append(f"{stats['failed']} von {stats['total']} E-Mails fehlgeschlagen")
+    if retry_later:
+        problems.append(f"{retry_later} davon beim nächsten Abruf erneut")
     try:
         warning = await asyncio.to_thread(
             _file_emails_sync, snapshot, password, settings.IMAP_TIMEOUT,

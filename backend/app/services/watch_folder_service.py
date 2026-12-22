@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
 from watchdog.events import FileCreatedEvent, FileModifiedEvent, FileMovedEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserverVFS
@@ -16,9 +17,11 @@ from watchdog.observers.polling import PollingObserverVFS
 from app.config import Settings
 from app.core import network_share
 from app.core.file_utils import get_file_extension
+from app.core.public_errors import internal_error_message
 from app.models.processing_job import JobSource
 from app.services import network_folder_service
 from app.services.file_validation_service import FileValidationError, is_allowed_file_type
+from app.services.notification_service import notify_system
 from app.services.upload_service import SourceUnavailableError, discard_upload, process_upload
 
 logger = logging.getLogger("zettelwirtschaft.watch_folder")
@@ -261,6 +264,20 @@ def _finish_original(file_path: Path, watch_dir: Path, settings: Settings) -> bo
     return False
 
 
+async def _notify_rejected(session_factory, original_name: str, reason: str) -> None:
+    """Abgelehnte Datei in der Glocke melden — sie verschwindet sonst unbemerkt in ``rejected``."""
+    try:
+        async with session_factory() as session:
+            notify_system(
+                session, f"Datei abgelehnt: {original_name}",
+                f"„{original_name}“ aus dem Watch-Ordner wurde nicht übernommen: {reason} "
+                "Die Datei liegt im Unterordner „rejected“.",
+            )
+            await session.commit()
+    except Exception:
+        logger.warning("Benachrichtigung zu %s nicht gespeichert", original_name, exc_info=True)
+
+
 async def _import_file(
     file_path: Path, file_size: int, watch_dir: Path, session_factory, settings: Settings,
     access: _Access = LOCAL,
@@ -311,11 +328,19 @@ async def _import_file(
         except FileValidationError as e:
             logger.warning("Datei abgelehnt: %s - %s", original_name, e.message)
             await access.run(_move_to_rejected, file_path, watch_dir)
+            await _notify_rejected(session_factory, original_name, e.message)
             return REJECTED
 
-        except Exception:
+        except SQLAlchemyError:
+            # Datenbank gesperrt o. ae. liegt nicht an der Datei: das naechste
+            # Einlesen des Ordners versucht es erneut.
+            logger.exception("Watch-Ordner-Datei %s nicht eingereicht, bleibt liegen", original_name)
+            return SKIPPED
+
+        except Exception as e:
             logger.exception("Fehler bei Verarbeitung von Watch-Ordner-Datei: %s", original_name)
             await access.run(_move_to_rejected, file_path, watch_dir)
+            await _notify_rejected(session_factory, original_name, internal_error_message(e))
             return REJECTED
     finally:
         task_lease.close()

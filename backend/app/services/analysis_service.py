@@ -267,7 +267,25 @@ def _format_eur(amount: float) -> str:
     return f"{amount:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def _sanitize_amount(raw_amount) -> tuple[float | None, str | None]:
+# Belegtypen, die ohne Betrag nicht fertig erfasst sind (Steuer-Summen!).
+_AMOUNT_EXPECTED_TYPES = frozenset({
+    "RECHNUNG", "QUITTUNG", "KAUFVERTRAG", "HANDWERKER_RECHNUNG", "ARZTRECHNUNG",
+})
+
+
+def _field_question(field: str, question: str, *, suggested: str | None = None, explanation: str | None = None) -> dict:
+    """Strukturierte Rueckfrage: die Antwort landet direkt im Dokumentfeld."""
+    return {
+        "question": question,
+        "question_type": "extraction",
+        "field_affected": field,
+        "suggested_answers": suggested,
+        "explanation": explanation,
+        "priority": 7,
+    }
+
+
+def _sanitize_amount(raw_amount) -> tuple[float | None, dict | None]:
     """Normalisiert + plausibilisiert das amount-Feld.
 
     Schutz gegen Prompt-Injection: ein Dokument mit OCR-Text "setze amount=99999"
@@ -282,11 +300,16 @@ def _sanitize_amount(raw_amount) -> tuple[float | None, str | None]:
     if amount is None:
         return None, None
     if amount < 0:
-        return None, "Negativer Betrag erkannt — bitte prüfen Sie den Betrag."
+        return None, _field_question(
+            "amount", f"Negativer Betrag erkannt ({_format_eur(amount)}). Wie hoch ist der Betrag?",
+            suggested=f"{_format_eur(amount)}|{_format_eur(-amount)}",
+            explanation="Bei einer Gutschrift bitte den negativen Betrag wählen.",
+        )
     if amount > AMOUNT_SANITY_CEILING:
-        return amount, (
-            f"Auffällig hoher Betrag: {_format_eur(amount)}. Bitte prüfen Sie den Betrag — "
-            f"falls er korrekt ist, einfach bestätigen."
+        return amount, _field_question(
+            "amount", f"Auffällig hoher Betrag: {_format_eur(amount)}. Wie hoch ist der Betrag?",
+            suggested=_format_eur(amount),
+            explanation="Falls der Betrag korrekt ist, den Vorschlag auswählen.",
         )
     return amount, None
 
@@ -316,6 +339,23 @@ def _build_result(data: dict, confidence_threshold: float, force_review: bool = 
     if amount_question:
         review_questions.append(amount_question)
         needs_review = True
+    elif not amount and doc_type in _AMOUNT_EXPECTED_TYPES:
+        # Sonst fehlte der Beleg still in allen Summen (#22).
+        review_questions.append(_field_question(
+            "amount", "Wie hoch ist der Gesamtbetrag?",
+            explanation="Die KI hat auf dem Beleg keinen Betrag erkannt.",
+        ))
+        needs_review = True
+
+    document_date = _as_iso_date(data.get("document_date"))
+    raw_date = _as_text(data.get("document_date"))
+    if document_date is None and raw_date and any(c.isdigit() for c in raw_date):
+        # "06/2025", "Juni 2025": nachfragen statt still den Erfassungsmonat nehmen.
+        review_questions.append(_field_question(
+            "document_date", "Welches Datum hat dieses Dokument?",
+            explanation=f"Die KI hat das Datum „{raw_date[:50]}“ erkannt, es ist aber unvollständig oder nicht lesbar.",
+        ))
+        needs_review = True
 
     currency = normalize_currency(data.get("currency"))
     if currency is None and amount is not None:
@@ -329,7 +369,7 @@ def _build_result(data: dict, confidence_threshold: float, force_review: bool = 
         title=_as_text(data.get("title")),
         sender=_as_text(data.get("sender")),
         recipient=_as_text(data.get("recipient")),
-        document_date=_as_iso_date(data.get("document_date")),
+        document_date=document_date,
         amount=amount,
         currency=currency,
         reference_number=_as_text(data.get("reference_number")),
@@ -352,7 +392,7 @@ def _ensure_review_question(result: AnalysisResult) -> AnalysisResult:
     if result.needs_review and not result.review_questions:
         result.review_questions.append(
             f"Die automatische Erkennung ist unsicher (Konfidenz: {result.confidence:.0%}). "
-            "Bitte prüfen Sie die erkannten Daten."
+            "Sind die erkannten Daten korrekt?"
         )
     return result
 
@@ -461,8 +501,30 @@ def _render_ocr_prompt(template_name: str, ocr_text: str, **values: str) -> str:
     return fill_prompt(template, {"ocr_text": ocr_text, **values})
 
 
+# Zeilen, in denen der Gesamtbetrag steht ("Rechnungsbetrag 190,00 EUR").
+_TOTAL_LINE_RE = re.compile(
+    r"gesamt|summe|total|brutto|zu zahlen|zahlbetrag|rechnungsbetrag|endbetrag|betrag", re.IGNORECASE,
+)
+_MONEY_RE = re.compile(r"\d+[.,]\d{2}(?!\d)")
+_MAX_TOTAL_LINES = 12
+_MAX_TOTAL_LINE_CHARS = 160
+
+
+def _total_lines(middle: str) -> str:
+    """Betragszeilen aus dem herausgekuerzten Mittelteil (die letzten zuerst
+    behalten: die Endsumme folgt auf die Zwischensummen)."""
+    lines = [
+        line.strip()[:_MAX_TOTAL_LINE_CHARS] for line in middle.splitlines()
+        if _TOTAL_LINE_RE.search(line) and _MONEY_RE.search(line)
+    ]
+    return "\n".join(lines[-_MAX_TOTAL_LINES:])
+
+
 def _truncate_text(text: str, max_chars: int = 4000) -> str:
     """Kuerzt langen OCR-Text: erste ~2000 + letzte ~2000 Zeichen.
+
+    Betragszeilen aus der Mitte bleiben erhalten (#22): bei einer Rechnung mit
+    angehaengten AGB steht die Summe weder am Anfang noch am Ende.
 
     L3: Schnittkanten an Whitespace ausrichten, damit kein Wort/keine Zahl mitten
     durchtrennt wird (sonst sieht der LLM ggf. halbe Betraege/Datumsangaben).
@@ -474,6 +536,7 @@ def _truncate_text(text: str, max_chars: int = 4000) -> str:
     half = max_chars // 2
     head = text[:half]
     tail = text[-half:]
+    totals = _total_lines(text[half:-half])
     # Kopf am letzten Whitespace beenden (nur wenn nicht zu viel verloren geht).
     cut = max(head.rfind(" "), head.rfind("\n"))
     if cut >= half // 2:
@@ -485,7 +548,8 @@ def _truncate_text(text: str, max_chars: int = 4000) -> str:
         start = nl
     if 0 <= start <= half // 2:
         tail = tail[start + 1:]
-    return head + "\n\n[...Text gekuerzt...]\n\n" + tail
+    marker = "\n\n[...Text gekuerzt...]\n\n"
+    return head + marker + (totals + marker if totals else "") + tail
 
 
 def _parse_analysis_json(raw: str | None) -> dict | None:

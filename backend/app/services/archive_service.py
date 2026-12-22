@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.date_utils import add_months, parse_date_lenient
-from app.core.normalize import DEFAULT_CURRENCY, normalize_currency, normalize_tax_category
+from app.core.normalize import DEFAULT_CURRENCY, normalize_currency, tax_category_for
 from app.models.audit_log import AuditAction, AuditLog
 from app.models.document import Document, DocumentStatus, DocumentTag, DocumentType, ReviewStatus, Tag
 from app.models.review_question import ReviewQuestion
@@ -149,12 +149,6 @@ def _parse_document_type(type_str: str | None) -> DocumentType:
         return DocumentType(type_str)
     except ValueError:
         return DocumentType.SONSTIGES
-
-
-def _parse_tax_category(category_str: str | None) -> str | None:
-    """Steuerkategorie aus dem LLM-Wert (erster gueltiger Teil bei 'A | B').
-    Delegiert an app.core.normalize (Single Source fuer alle Pfade)."""
-    return normalize_tax_category(category_str)
 
 
 def normalize_tag_names(tag_names) -> list[str]:
@@ -592,7 +586,7 @@ async def archive_document(
     )
     if unparsed_date:
         logger.warning("Dokumentdatum nicht lesbar: %r", unparsed_date)
-    tax_category = _parse_tax_category(analysis.tax_category)
+    tax_category = tax_category_for(analysis.tax_category, doc_type, analysis.tax_relevant)
 
     # Filing Scope bestimmen
     ocr_text = ocr_result.full_text if ocr_result else None

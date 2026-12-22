@@ -284,6 +284,34 @@ async def start_run(
     return run
 
 
+async def retry_failed(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    run_id: str,
+) -> ReanalysisRun:
+    """Neuer Lauf (gleiche OCR-Option) nur mit den fehlgeschlagenen Dokumenten eines beendeten Laufs.
+
+    Raises:
+        LookupError: unbekannter Lauf.
+        ValueError: nichts zu wiederholen (inzwischen geloescht oder freigegeben).
+        RunConflictError: es gibt bereits einen aktiven Lauf.
+    """
+    async with session_factory() as session:
+        run = await session.get(ReanalysisRun, run_id)
+        if run is None:
+            raise LookupError(RUN_NOT_FOUND_MESSAGE)
+        with_ocr = run.with_ocr
+        failed = list((await session.execute(
+            select(ReanalysisRunItem.document_id)
+            .where(ReanalysisRunItem.run_id == run_id)
+            .where(ReanalysisRunItem.status == RunItemStatus.FAILED)
+            .order_by(ReanalysisRunItem.position)
+        )).scalars())
+    return await start_run(
+        session_factory, settings, document_ids=failed, outdated=False, with_ocr=with_ocr,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -578,6 +606,9 @@ async def process_next_item(
             await session.commit()
             return finished
         item_id, document_id = row
+        if run.model != settings.OLLAMA_MODEL:
+            # Modellwechsel + Neustart mitten im Lauf: ab hier zaehlt das neue Modell.
+            run.model = settings.OLLAMA_MODEL
         claim = await session.execute(
             update(ReanalysisRunItem)
             .where(ReanalysisRunItem.id == item_id)

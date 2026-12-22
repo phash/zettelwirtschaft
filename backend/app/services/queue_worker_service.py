@@ -249,6 +249,17 @@ async def _process_job(
 
     logger.info("Job %s verarbeitet -> Dokument %s archiviert", job.id, archived_document.id)
 
+    # Quelldatei erst nach erfolgreichem Commit loeschen (archive_service kopiert
+    # statt move). Bei Fehler bleibt sie fuer einen Retry im Upload-Ordner; bei
+    # einem Duplikat entfernt sie _fail_job (FH-05). Vor Export/Vektorisierung:
+    # wird der Dienst dort beendet, bliebe sie sonst fuer immer liegen.
+    try:
+        if file_path.exists():
+            file_path.unlink()
+        prune_empty_split_dir(file_path, settings)
+    except OSError:
+        logger.warning("Quelldatei konnte nicht geloescht werden: %s", file_path)
+
     # R2: Export-Kopie NACH dem Commit (best effort) — ein Netzwerk-Export haelt
     # so keine SQLite-Schreibsperre waehrend Verbindungsaufbau und Kopie.
     for export_request in export_requests:
@@ -270,16 +281,6 @@ async def _process_job(
             archived_document.id,
             exc_info=True,
         )
-
-    # Quelldatei erst nach erfolgreichem Commit loeschen (archive_service kopiert
-    # statt move). Bei Fehler bleibt sie fuer einen Retry im Upload-Ordner; bei
-    # einem Duplikat entfernt sie _fail_job (FH-05).
-    try:
-        if file_path.exists():
-            file_path.unlink()
-        prune_empty_split_dir(file_path, settings)
-    except OSError:
-        logger.warning("Quelldatei konnte nicht geloescht werden: %s", file_path)
 
     # "Dokument aufteilen": Original nach dem letzten Teil soft-deleted.
     await split_service.delete_original_vectors(original_id, settings)
@@ -350,6 +351,25 @@ async def _fail_job(
         remove_job_file(duplicate_copy, settings)
     if settings is not None:
         await split_service.delete_original_vectors(original_id, settings)
+
+
+# Wartezeiten, wenn selbst das Fehler-Bookkeeping scheitert (DB gesperrt, Platte voll).
+_FAIL_JOB_RETRY_DELAYS_S = (1, 5, 15, 30, 60, 60, 60, 60)
+
+
+async def _fail_job_persistently(session_factory, job_id: str, error_message: str, **kwargs) -> None:
+    """``_fail_job`` mit Wiederholung.
+
+    Ohne sie bliebe der Job bis zum Neustart PROCESSING: weder wiederholbar noch
+    entfernbar, und der Massenlauf der Neu-Analyse wartete auf ihn.
+    """
+    for delay in _FAIL_JOB_RETRY_DELAYS_S:
+        try:
+            return await _fail_job(session_factory, job_id, error_message, **kwargs)
+        except Exception:
+            logger.exception("Fehlerstatus von Job %s nicht gespeichert, neuer Versuch in %d s", job_id, delay)
+            await asyncio.sleep(delay)
+    await _fail_job(session_factory, job_id, error_message, **kwargs)
 
 
 async def recover_interrupted_jobs(session: AsyncSession, settings: Settings) -> int:
@@ -484,7 +504,7 @@ async def run_queue_worker(
                         logger.exception("Rollback nach Job-Fehler fehlgeschlagen")
 
                     if isinstance(e, _NonRetryableJobError):
-                        await _fail_job(
+                        await _fail_job_persistently(
                             session_factory, job_id, e.message,
                             error_code=e.error_code, document_id=e.document_id,
                             count_attempt=False, max_retries=settings.MAX_RETRIES,
@@ -494,7 +514,7 @@ async def run_queue_worker(
                         # Unerwartet: Details (Pfade, SQL) nur ins Log, der
                         # Job-Fehler geht per /api/jobs an den Client.
                         logger.exception("Job %s fehlgeschlagen", job_id)
-                        await _fail_job(
+                        await _fail_job_persistently(
                             session_factory, job_id,
                             internal_error_message(e),
                             count_attempt=True, max_retries=settings.MAX_RETRIES,

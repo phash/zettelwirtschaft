@@ -46,6 +46,16 @@ class TestCreateBackup:
         with zipfile.ZipFile(path) as zf:
             assert zf.namelist() == ["database/zettelwirtschaft.db"]
 
+    def test_full_backup_contains_waiting_files_and_old_timestamps(self, test_settings: Settings):
+        """Stapel und Uploads gehoeren dazu; ZIP kennt keine Daten vor 1980."""
+        _make_db(test_settings)
+        for root in (Path(test_settings.ARCHIVE_DIR), test_settings.split_dir, Path(test_settings.UPLOAD_DIR)):
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "a.pdf").write_bytes(b"x")
+            os.utime(root / "a.pdf", (0, 0))
+        with zipfile.ZipFile(create_backup(test_settings, include_documents=True)) as zf:
+            assert {"documents/a.pdf", "split/a.pdf", "uploads/a.pdf"} <= set(zf.namelist())
+
     def test_missing_database_raises_and_writes_nothing(self, test_settings: Settings, tmp_path):
         """Regression: fehlende DB ergab ein leeres, als Erfolg gemeldetes ZIP."""
         out = tmp_path / "out"

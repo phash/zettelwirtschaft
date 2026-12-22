@@ -5,6 +5,7 @@ from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db_types import UTCDateTime
+from app.core.review_questions import describe_question
 from app.database import Base
 
 
@@ -31,6 +32,15 @@ class ReviewQuestion(Base):
     answered_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
     document: Mapped["Document"] = relationship(back_populates="review_questions")
+
+    @property
+    def answer_mode(self) -> str:
+        return describe_question(self.question, self.field_affected, self.suggested_answers).answer_mode
+
+    @property
+    def target_field(self) -> str | None:
+        """Feld, auf das die Antwort wirkt (gespeichert oder aus dem Fragetext abgeleitet)."""
+        return describe_question(self.question, self.field_affected, self.suggested_answers).field
 
 
 from app.models.document import Document  # noqa: E402

@@ -2,12 +2,13 @@ import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.core.query_params import parse_enum_list
 from app.database import get_db
+from app.models.document import Document
 from app.models.processing_job import JOB_ERROR_DUPLICATE, JobStatus, ProcessingJob
 from app.models.split_batch import SplitBatch, SplitBatchStatus
 from app.schemas.processing_job import JobListItem, PaginatedJobsResponse, SplitProgress
@@ -173,6 +174,11 @@ async def dismiss_job(
     # Job-Ablage und nie die Quelle eines aktiven Stapels.
     if not split_service.is_protected(upload_file, protected):
         remove_job_file(upload_file, settings)
+    # Vorschaubild des Jobs: beim Archivieren gehoert es zum Dokument.
+    thumbnail = Path(settings.THUMBNAIL_DIR) / f"{job_id}.png"
+    in_use = await db.scalar(select(exists().where(Document.thumbnail_path.endswith(thumbnail.name))))
+    if not in_use:
+        thumbnail.unlink(missing_ok=True)
 
     logger.info("Fehlgeschlagener Job %s entfernt", job_id)
     return Response(status_code=204)

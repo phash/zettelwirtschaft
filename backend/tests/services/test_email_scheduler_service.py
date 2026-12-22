@@ -135,6 +135,7 @@ def _stats(remaining=0):
 @pytest.fixture(autouse=True)
 def _clear_backlog():
     email_scheduler_service._backlog.clear()
+    email_scheduler_service._backlog_paused_until.clear()
     yield
     email_scheduler_service._backlog.clear()
 
@@ -188,6 +189,23 @@ async def test_backlog_continues_on_next_tick(test_session_factory, test_setting
         await run_scheduler_tick(test_session_factory, test_settings, now + timedelta(minutes=1))
         await run_scheduler_tick(test_session_factory, test_settings, now + timedelta(minutes=2))
     assert fetch.await_count == 2
+
+
+async def test_backlog_pauses_after_an_error(test_session_factory, test_settings):
+    """Falsches Passwort waehrend eines Rueckstands: nicht jede Minute anmelden."""
+    [account_id] = await _add_accounts(test_session_factory, ("A", ScheduleType.CRON, "0 8 * * *"))
+    fetch = AsyncMock(side_effect=[_stats(remaining=5), {**_stats(), "error": "Anmeldung"}, _stats()])
+    now = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+    with patch.object(email_scheduler_service, "fetch_emails_for_account", fetch):
+        await run_scheduler_tick(test_session_factory, test_settings, now)
+        async with test_session_factory() as s:
+            (await s.get(EmailAccount, account_id)).last_checked_at = now
+            await s.commit()
+        for minutes in (1, 2, 3):
+            await run_scheduler_tick(test_session_factory, test_settings, now + timedelta(minutes=minutes))
+        assert fetch.await_count == 2
+        await run_scheduler_tick(test_session_factory, test_settings, now + timedelta(minutes=32))
+    assert fetch.await_count == 3
 
 
 async def test_scheduler_loop_runs_ticks_until_cancelled(test_session_factory, test_settings):

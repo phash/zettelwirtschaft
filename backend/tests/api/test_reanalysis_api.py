@@ -10,7 +10,13 @@ from sqlalchemy import select
 from app.models.background_task import BackgroundTask, TaskStatus
 from app.models.document import Document, DocumentStatus, DocumentType, ReviewStatus
 from app.models.filing_scope import FilingScope
-from app.models.reanalysis import ReanalysisProposal
+from app.models.reanalysis import (
+    ReanalysisProposal,
+    ReanalysisRun,
+    ReanalysisRunItem,
+    RunItemStatus,
+    RunStatus,
+)
 from app.services.task_service import wait_for_task
 from tests.factories import make_document
 from tests.support.reanalysis_fixtures import make_analysis
@@ -310,7 +316,7 @@ async def test_apply_all_task(client, db_session, test_session_factory):
     await wait_for_task(task["id"], timeout=10)
     async with test_session_factory() as session:
         stored = await session.get(BackgroundTask, task["id"])
-        assert stored.result == {"applied": 2, "conflicts": 0, "errors": 0}
+        assert stored.result == {"applied": 2, "conflicts": 0, "errors": 0, "undecided": 0}
         assert (await session.get(Document, a.id)).amount == Decimal("120")
         assert (await session.get(Document, b.id)).issuer == "Neue Praxis"
     assert await _proposal_count(test_session_factory) == 0
@@ -328,7 +334,7 @@ async def test_apply_all_with_field_filter_counts_conflicts(client, db_session, 
     await wait_for_task(resp.json()["id"], timeout=10)
     async with test_session_factory() as session:
         stored = await session.get(BackgroundTask, resp.json()["id"])
-    assert stored.result == {"applied": 0, "conflicts": 1, "errors": 0}
+    assert stored.result == {"applied": 0, "conflicts": 1, "errors": 0, "undecided": 0}
     assert await _proposal_count(test_session_factory) == 2  # plain hat keine Bereichs-Aenderung
 
 
@@ -341,11 +347,30 @@ async def test_apply_all_field_filter_applies_all_changes_of_selected(client, db
     await wait_for_task(resp.json()["id"], timeout=10)
     async with test_session_factory() as session:
         stored = await session.get(BackgroundTask, resp.json()["id"])
-        assert stored.result == {"applied": 1, "conflicts": 0, "errors": 0}
+        assert stored.result == {"applied": 1, "conflicts": 0, "errors": 0, "undecided": 0}
         changed = await session.get(Document, doc.id)
         assert changed.amount == Decimal("120") and changed.issuer == "Neue Praxis"
         assert (await session.get(Document, other.id)).issuer == "Praxis Dr. Muster"
     assert await _proposal_count(test_session_factory) == 1
+
+
+async def test_apply_all_keeps_values_the_new_analysis_lost(client, db_session, test_session_factory):
+    """Ein schlechteres Modell darf gefuellte Felder nicht im Sammellauf leeren."""
+    mixed = await _doc(db_session)
+    only_loss = await _doc(db_session)
+    await _propose(db_session, mixed, amount=None, sender="Neue Praxis")
+    await _propose(db_session, only_loss, amount=None, title="Anderer Titel")
+    resp = await client.post("/api/reanalysis/proposals/apply-all", json={})
+    await wait_for_task(resp.json()["id"], timeout=10)
+    async with test_session_factory() as session:
+        stored = await session.get(BackgroundTask, resp.json()["id"])
+        assert stored.result == {"applied": 1, "conflicts": 0, "errors": 0, "undecided": 1}
+        changed = await session.get(Document, mixed.id)
+        assert changed.amount is not None and changed.issuer == "Neue Praxis"
+        assert (await session.get(Document, only_loss.id)).amount is not None
+    assert await _proposal_count(test_session_factory) == 1  # only_loss bleibt offen
+    body = (await client.get(f"/api/reanalysis/proposals/{only_loss.id}")).json()
+    assert {c["field"]: c["loses_value"] for c in body["changes"]}["amount"] is True
 
 
 async def test_apply_all_unexpected_error_is_counted_and_continues(client, db_session, test_session_factory, monkeypatch):
@@ -368,7 +393,7 @@ async def test_apply_all_unexpected_error_is_counted_and_continues(client, db_se
     async with test_session_factory() as session:
         stored = await session.get(BackgroundTask, resp.json()["id"])
         assert stored.status == TaskStatus.SUCCEEDED
-        assert stored.result == {"applied": 1, "conflicts": 0, "errors": 1}
+        assert stored.result == {"applied": 1, "conflicts": 0, "errors": 1, "undecided": 0}
         assert (await session.get(Document, b.id)).amount == Decimal("130")
 
 
@@ -580,3 +605,21 @@ async def test_proposal_response_has_values_without_new_date(client, db_session)
     assert changes["document_date"]["without_new_date"] is None
     assert changes["tax_year"]["new"] == 2025
     assert changes["tax_year"]["without_new_date"] == {"unchanged": True}
+
+
+async def test_retry_failed_starts_run_with_failed_documents_only(client, db_session):
+    failed, done = await _doc(db_session), await _doc(db_session)
+    run = ReanalysisRun(status=RunStatus.DONE, model="alt", with_ocr=True, total=2)
+    db_session.add(run)
+    await db_session.flush()
+    db_session.add_all([
+        ReanalysisRunItem(run_id=run.id, document_id=failed.id, position=0, status=RunItemStatus.FAILED),
+        ReanalysisRunItem(run_id=run.id, document_id=done.id, position=1, status=RunItemStatus.PROPOSED),
+    ])
+    await db_session.commit()
+
+    resp = await client.post(f"/api/reanalysis/runs/{run.id}/retry-failed")
+    assert resp.status_code == 201
+    assert resp.json()["total"] == 1 and resp.json()["with_ocr"] is True
+    assert (await client.post(f"/api/reanalysis/runs/{run.id}/retry-failed")).status_code == 409
+    assert (await client.post("/api/reanalysis/runs/unbekannt/retry-failed")).status_code == 404

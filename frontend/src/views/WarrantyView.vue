@@ -8,11 +8,16 @@ import { pluralize } from '../utils/pluralize'
 
 const notify = useNotificationStore()
 const loading = ref(true)
+const loadError = ref(false)
 const warranties = ref([])
 const stats = ref(null)
 const filterStatus = ref('all')
 
+// Nur die Antwort der jüngsten Anfrage zählt (schneller Filterwechsel).
+let requestId = 0
+
 async function loadData() {
+  const id = ++requestId
   loading.value = true
   try {
     const statusParam = filterStatus.value === 'all' ? undefined : filterStatus.value
@@ -20,12 +25,16 @@ async function loadData() {
       getWarranties({ status: statusParam }),
       getWarrantyStats(),
     ])
+    if (id !== requestId) return
     warranties.value = ws
     stats.value = st
+    loadError.value = false
   } catch {
+    if (id !== requestId) return
+    loadError.value = true
     notify.error('Garantiedaten konnten nicht geladen werden.')
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -85,7 +94,11 @@ onMounted(loadData)
       </div>
 
       <!-- Leerer Zustand -->
-      <div v-if="warranties.length === 0" class="card text-center py-12">
+      <div v-if="loadError" class="card text-center py-12" role="alert">
+        <p class="text-gray-600">Die Garantien sind gerade nicht abrufbar.</p>
+        <button type="button" class="btn-primary mt-4" @click="loadData">Erneut versuchen</button>
+      </div>
+      <div v-else-if="warranties.length === 0" class="card text-center py-12">
         <svg class="mx-auto h-12 w-12 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1">
           <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
         </svg>
