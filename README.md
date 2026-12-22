@@ -202,7 +202,7 @@ Nach dem ersten Start werden folgende Verzeichnisse unter `data/` angelegt:
 - **Weitere Korrekturen:** abgebrochener Aufbau des Vektor-Index wird beim nächsten Start fortgesetzt, Watch-Ordner behält Dateien bei Datenbankfehlern und meldet abgelehnte Dateien, Suche ignoriert Groß-/Kleinschreibung auch bei Umlauten, Ladefehler werden als solche angezeigt (statt „Alles geprüft!“ oder leerer Einstellungen).
 - **Abhängigkeiten:** FastAPI 0.168, uvicorn 0.58, httpx 0.29, watchdog 7, croniter 8, cryptography 51, reportlab 5.1; Vite 8.4, Vitest 5, vue-router 5.7, jsdom 31, Playwright 1.66.
 - **Steuer:** Ein Ablagebereich, der schon während des ersten Ladens gewählt wird, wirkt jetzt auf Summen und Prüfung.
-- Tests: Backend **1840** (28 übersprungen, u. a. ohne vollständiges ChromaDB), E2E **736** (Desktop + Mobile, 4 übersprungen), Vitest 53.
+- Tests: Backend **1885** (28 übersprungen, u. a. ohne vollständiges ChromaDB), E2E **742** (Desktop + Mobile, 4 übersprungen), Vitest 55.
 
 ### v1.8.0
 - **Neu analysieren mit Änderungsvorschlag (#39):** Ein Dokument lässt sich in der Detailansicht mit dem aktuellen KI-Modell neu analysieren (optional mit neuer Texterkennung). Das Ergebnis ist immer ein Vorschlag: die App zeigt die Unterschiede zum aktuellen Stand, du übernimmst alles oder nur einzelne Felder; von dir bearbeitete Felder bleiben geschützt. Ändern sich nur Titel und Zusammenfassung, gilt das Dokument als unverändert. Ebenso geschützt: von dir vergebene Tags (auch die beim Aufteilen vom Original übernommenen) und ein vorgegebener Ablagebereich (E-Mail-Konto, aufgeteiltes Original). Wählst du das neue Datum ab, zeigt die Vorschau, was dann für Steuerjahr und Garantie gilt.
