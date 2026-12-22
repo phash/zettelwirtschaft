@@ -1,16 +1,16 @@
 {
   "product": "zettelwirtschaft",
-  "latest_version": "1.8.0",
-  "published_at": "2026-10-25",
+  "latest_version": "1.9.0",
+  "published_at": "2026-12-22",
   "release_url": "https://zettelwirtschaft.mr-development.de/download.html",
-  "notes": "Neu: Dokumente mit dem aktuellen KI-Modell neu analysieren – als Änderungsvorschlag, den du ganz oder feldweise übernimmst; auch als Sammellauf über mehrere Dokumente.",
+  "notes": "Neu: Rückfragen mit Ja/Nein beantworten, zusätzliche Steuerkategorien (z. B. Spenden, Kinderbetreuung, Einkünfte) und eine sicherere Neu-Analyse ohne stillen Verlust vorhandener Werte.",
   "min_supported": "1.0.0",
   "downloads": {
-    "source_tar_gz": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-1.8.0-source.tar.gz",
-    "source_zip": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-1.8.0-source.zip",
-    "backend_image": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-backend-1.8.0-docker-image.tar.gz",
-    "frontend_image": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-frontend-1.8.0-docker-image.tar.gz",
-    "windows_setup": "https://zettelwirtschaft.mr-development.de/downloads/Zettelwirtschaft-1.8.0-Native-Setup.exe",
-    "windows_update": "https://zettelwirtschaft.mr-development.de/downloads/Zettelwirtschaft-1.8.0-native-update.zip"
+    "source_tar_gz": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-1.9.0-source.tar.gz",
+    "source_zip": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-1.9.0-source.zip",
+    "backend_image": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-backend-1.9.0-docker-image.tar.gz",
+    "frontend_image": "https://zettelwirtschaft.mr-development.de/downloads/zettelwirtschaft-frontend-1.9.0-docker-image.tar.gz",
+    "windows_setup": "https://zettelwirtschaft.mr-development.de/downloads/Zettelwirtschaft-1.9.0-Native-Setup.exe",
+    "windows_update": "https://zettelwirtschaft.mr-development.de/downloads/Zettelwirtschaft-1.9.0-native-update.zip"
   }
 }

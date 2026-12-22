@@ -4,7 +4,7 @@
 
 Wichtige Fakten:
 
-- Aktuelle Version: 1.8.0 (25.10.2026)
+- Aktuelle Version: 1.9.0 (22.12.2026)
 - Lizenz: AGPL-3.0, kostenlos; Quellcode: https://github.com/phash/zettelwirtschaft
 - Systeme: Windows 10/11 als Windows-Dienst (Setup.exe, ohne Docker) oder Linux/NAS mit Docker Compose
 - Hardware: ab 8 GB RAM und ca. 10 GB Speicher; NVIDIA-GPU optional
