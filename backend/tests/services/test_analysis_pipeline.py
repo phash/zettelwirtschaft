@@ -206,7 +206,8 @@ class TestPipelineDegradation:
         analysis, _ = await _run(test_settings, tmp_path, [_combined(needs_review=True)])
         assert analysis.needs_review is True
         assert len(analysis.review_questions) == 1
-        assert "prüfen" in analysis.review_questions[0]
+        # Mit "Ja" beantwortbar (#23): die Oberfläche zeigt dafür Ja/Nein-Knöpfe.
+        assert analysis.review_questions[0].endswith("Sind die erkannten Daten korrekt?")
 
     async def test_low_confidence_question_mentions_confidence(self, test_settings, tmp_path):
         analysis, _ = await _run(test_settings, tmp_path, [_combined(confidence=0.4)])

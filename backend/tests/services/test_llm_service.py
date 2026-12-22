@@ -72,8 +72,10 @@ class TestLoadPromptTemplate:
         assert "confidence < 0.7" not in combined
         assert "2024" not in combined and "2024" not in tax
         assert "deutsche Steuerrecht" not in tax.replace("das deutsche Steuerrecht", "")
-        assert "Lohnabrechnungen sind immer steuerrelevant" in combined
-        assert "Lohnabrechnungen -> immer steuerrelevant" in tax
+        rules = [[line for line in p.splitlines() if "Einkuenfte: Lohnabrechnung" in line] for p in (combined, tax)]
+        assert len(rules[0]) == 1
+        assert rules[0] == rules[1]
+        assert "immer steuerrelevant, nie Werbungskosten" in rules[0][0]
 
 
 class TestFillPrompt:
