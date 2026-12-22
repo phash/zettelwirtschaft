@@ -9,6 +9,7 @@ import { apiErrorMessage } from '../../utils/apiErrors'
 
 const notify = useNotificationStore()
 const loading = ref(true)
+const loadError = ref(false)
 const busy = ref(false)
 const autoEnabled = ref(true)
 const minPages = ref(3)
@@ -33,8 +34,10 @@ async function load() {
     const data = await getSplitSettings()
     applySaved(data)
     maxPages.value = data.max_pages
+    loadError.value = false
   } catch {
-    // Einstellungen sind optional — Felder bleiben auf den Defaults
+    // Felder bleiben gesperrt: Speichern überschriebe sonst die echten Werte mit Defaults
+    loadError.value = true
   } finally {
     loading.value = false
   }
@@ -86,13 +89,17 @@ onMounted(load)
 <template>
   <div class="card space-y-4" data-testid="split-settings">
     <h2 class="text-lg font-semibold text-gray-900">Verarbeitung</h2>
+    <p v-if="loadError" class="text-sm text-red-600" role="alert">
+      Einstellungen konnten nicht geladen werden.
+      <button type="button" class="underline" @click="load">Erneut versuchen</button>
+    </p>
 
     <label class="flex cursor-pointer items-start gap-3">
       <input
         v-model="autoEnabled"
         type="checkbox"
         class="mt-1 h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-        :disabled="busy || loading"
+        :disabled="busy || loading || loadError"
         data-testid="split-auto-enabled"
         @change="saveToggle"
       />
@@ -114,7 +121,7 @@ onMounted(load)
           :max="maxPages"
           step="1"
           class="input w-28"
-          :disabled="busy || loading || !autoEnabled"
+          :disabled="busy || loading || loadError || !autoEnabled"
           data-testid="split-min-pages"
         />
       </label>
@@ -122,7 +129,7 @@ onMounted(load)
         type="button"
         class="btn-secondary"
         aria-label="Mindestseitenzahl speichern"
-        :disabled="busy || loading || !autoEnabled"
+        :disabled="busy || loading || loadError || !autoEnabled"
         @click="saveMinPages"
       >Speichern</button>
     </div>
@@ -136,7 +143,7 @@ onMounted(load)
         v-model="useLlm"
         type="checkbox"
         class="mt-1 h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-        :disabled="busy || loading"
+        :disabled="busy || loading || loadError"
         data-testid="split-use-llm"
         @change="saveLlmToggle"
       />

@@ -97,6 +97,20 @@ def normalize_tax_category(value) -> str | None:
     return None
 
 
+def tax_category_for(category, document_type, tax_relevant: bool) -> str | None:
+    """Steuerkategorie der KI, fachlich korrigiert (#20).
+
+    Eine Lohnabrechnung weist Einkuenfte nach. Als Werbungskosten (so ordnen
+    Modelle sie oft ein) zaehlte das Gehalt als abzugsfaehige Ausgabe.
+    """
+    value = normalize_tax_category(category)
+    if enum_value(document_type) == DocumentType.LOHNABRECHNUNG.value and (
+        value in (TaxCategory.WERBUNGSKOSTEN.value, TaxCategory.KEINE.value) or (value is None and tax_relevant)
+    ):
+        return TaxCategory.EINKUENFTE.value
+    return value
+
+
 def normalize_currency(value) -> str | None:
     """ISO-4217-Code aus LLM-/Benutzer-Werten; ``None`` bleibt ``None``.
 

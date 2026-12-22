@@ -12,6 +12,7 @@ import pytest
 
 from app.models.background_task import TaskStatus
 from app.models.document import Document, DocumentStatus, DocumentTag, DocumentType, Tag, TaxCategory
+from app.models.filing_scope import FilingScope
 from app.services import vectorize_service
 from app.services.ollama_client import OllamaError, OllamaErrorKind, OllamaProbe
 from app.services.task_service import get_task, shutdown_tasks, wait_for_task
@@ -237,7 +238,8 @@ class TestInitialVectorize:
 
         with patch("app.services.vectorize_service.asyncio.to_thread", tracking),              patch("app.services.vectorize_service.get_collection_count", return_value=5) as count:
             await run_initial_vectorize(test_session_factory, test_settings, delay=0)
-        assert calls == [count]
+        assert calls[0] is count
+        assert vectorize_service._indexed_doc_ids in calls
 
 
     async def test_waits_for_embedding_model_before_rebuild(
@@ -317,3 +319,52 @@ class TestEmbeddingModelSwitch:
         client = vectorize_service._get_chroma_client(test_settings)
         names = {getattr(c, "name", c) for c in client.list_collections()}
         assert {"documents_bge-m3", "documents_qwen3-embedding_4b"} <= names
+
+
+class TestResumeIndex:
+    async def test_missing_documents_are_vectorized_at_startup(
+        self, chroma, model_ready, test_settings, db_session, test_session_factory,
+    ):
+        """Abgebrochener Aufbau: beim naechsten Start nur die fehlenden Dokumente."""
+        done = await _make_doc(db_session, doc_id="doc-a")
+        await _make_doc(db_session, doc_id="doc-b")
+        with patch("app.services.vectorize_service.embed_batch", _fake_embed()):
+            await vectorize_document(done, test_settings, test_session_factory)
+            task = await run_initial_vectorize(test_session_factory, test_settings, delay=0)
+            await wait_for_task(task.id, timeout=10)
+            assert (await get_task(test_session_factory, task.id)).result["total"] == 1
+            assert await run_initial_vectorize(test_session_factory, test_settings, delay=0) is None
+
+    async def test_rebuild_reads_each_document_fresh(self, test_settings, db_session, test_session_factory):
+        """Waehrend des Laufs geloeschte/bearbeitete Dokumente: aktueller Stand zaehlt."""
+        await _make_doc(db_session, doc_id="doc-a")
+        await _make_doc(db_session, doc_id="doc-b")
+        seen = []
+
+        async def vectorize(doc, settings, session_factory=None):
+            seen.append(doc.title)
+            async with test_session_factory() as session:
+                (await session.get(Document, "doc-b")).title = "Bearbeitet"
+                await session.commit()
+            return 1
+
+        with patch("app.services.vectorize_service.vectorize_document", vectorize):
+            await vectorize_service.vectorize_all_documents(test_session_factory, test_settings, document_ids=["doc-a", "doc-b"])
+        assert seen == ["Rechnung", "Bearbeitet"]
+
+
+async def test_scope_change_during_embedding_wins(chroma, test_settings, db_session, test_session_factory):
+    scope = FilingScope(name="Praxis", slug="praxis")
+    db_session.add(scope)
+    await db_session.commit()
+    await _make_doc(db_session, doc_id="doc-a")
+
+    async def embed(texts, settings):
+        async with test_session_factory() as session:
+            (await session.get(Document, "doc-a")).filing_scope_id = scope.id
+            await session.commit()
+        return [[1.0, 2.0, 3.0]] * len(texts)
+
+    with patch("app.services.vectorize_service.embed_batch", embed):
+        await vectorize_service.revectorize_document_safe("doc-a", test_settings, test_session_factory)
+    assert {m.get("filing_scope_id") for m in chroma.get()["metadatas"]} == {scope.id}

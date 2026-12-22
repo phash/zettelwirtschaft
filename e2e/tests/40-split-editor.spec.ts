@@ -197,6 +197,27 @@ test.describe('Split editor', () => {
     await expect(page).toHaveURL(/\/$/);
   });
 
+  test('Own cuts: leaving asks first, own actions do not', async ({ page }) => {
+    await setupSplitEditorMocks(page);
+    await page.route(`**/api/split/${MOCK_SPLIT_BATCH.id}/keep-whole`, (route) =>
+      route.fulfill({ json: makeSplitBatch({ status: 'KEPT_WHOLE' }) })
+    );
+    await page.goto(EDITOR_URL);
+    await marker(page, 2).click();
+    await expect(marker(page, 2)).toHaveAttribute('data-state', 'cut');
+
+    await page.evaluate(() => { history.pushState({}, '', '/hilfe'); dispatchEvent(new PopStateEvent('popstate', { state: {} })); });
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog).toContainText('Deine Schnitte sind noch nicht bestätigt');
+    await dialog.getByRole('button', { name: 'Weiter bearbeiten' }).click();
+    await expect(page.getByTestId('split-grid')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Als ein Dokument behalten' }).click();
+    await expect(page.getByText('Wird als ein Dokument verarbeitet.')).toBeVisible();
+    await expect(page.getByTestId('split-grid')).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
+  });
+
   test('Manual split: keep whole returns to the document, no discard', async ({ page }) => {
     const manual = makeSplitBatch({
       origin: 'MANUAL', job_source: 'SPLIT_REQUEST', source_document_id: MOCK_DOCUMENT_DETAIL.id,

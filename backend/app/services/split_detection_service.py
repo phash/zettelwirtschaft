@@ -28,6 +28,7 @@ heuristische Ergebnis.
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -264,6 +265,7 @@ async def _checkpoint(
     job_id: str,
     pages: list[dict],
     page_ocr: list[dict],
+    detection_ms: int,
 ) -> None:
     """Fortschritt sichern (eigene kurze Transaktion): Merkmale + pages_done
     am Stapel, Seitentext am Job — beides in einem Commit."""
@@ -271,7 +273,7 @@ async def _checkpoint(
         await s.execute(
             update(SplitBatch)
             .where(SplitBatch.id == batch_id)
-            .values(pages=json.dumps(pages), pages_done=len(pages))
+            .values(pages=json.dumps(pages), pages_done=len(pages), detection_ms=detection_ms)
             .execution_options(synchronize_session=False)
         )
         await s.execute(
@@ -306,6 +308,25 @@ def _read_margin_code(image) -> str | None:
     return None
 
 
+# Darunter ist eine Seite wirklich leer (eine 11-pt-Zeile auf A4: ~0,002).
+_FAINT_INK = 0.0005
+_FAINT_MIN_CONFIDENCE = 0.6
+_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+
+
+def _read_faint_page(path: Path, n: int, settings: Settings) -> ocr_service.PageText | None:
+    """OCR einer fast leeren Seite; None ohne verlaesslichen Text (Leerseite)."""
+    image = ocr_service.render_pdf_page_for_ocr(path, n)
+    if image is None:
+        return None
+    scanned = ocr_service.ocr_page_image(
+        image, n, settings.OCR_LANGUAGES, exclude_left=pdf_split_service.LEFT_STRIP,
+    )
+    if scanned is None or scanned.confidence < _FAINT_MIN_CONFIDENCE:
+        return None
+    return scanned if len(_WORD_RE.findall(scanned.text)) >= 2 else None
+
+
 def analyze_page(
     path: Path,
     n: int,
@@ -338,6 +359,14 @@ def analyze_page(
     margin_text = None
     if len(digital) >= ocr_service.MIN_DIGITAL_PAGE_CHARS:
         text, confidence, source = digital, 1.0, "digital"
+    elif blank and ink >= _FAINT_INK and ocr_allowed:
+        # Fast leer: eine Summenzeile oder Unterschrift braucht weniger Tinte als
+        # Staub und Durchdruck. Nur sicher gelesene Woerter machen daraus eine Textseite.
+        faint = _read_faint_page(path, n, settings)
+        if faint is not None:
+            text, confidence, source, blank = faint.text, faint.confidence, "ocr", False
+        else:
+            text, confidence, source = digital, (1.0 if digital else 0.0), "none"
     elif blank:
         # Leerseiten: keine Inhalts-OCR (spart ~0,5 s je Seite)
         text, confidence, source = digital, (1.0 if digital else 0.0), "none"
@@ -422,6 +451,8 @@ async def run_detection(
     Checkpoint alle CHECKPOINT_EVERY Seiten laufen in eigenen kurzen Sessions.
     """
     started = time.monotonic()
+    # Verbrauchte Zeit frueherer Laeufe (Pause/Neustart) zaehlt zum Budget.
+    prior_ms = batch.detection_ms or 0
     factory = _session_factory(session)
     path = Path(batch.file_path)
     done = batch.pages_done or 0
@@ -438,7 +469,7 @@ async def run_detection(
     thumb_dir = split_service.batch_thumbnail_dir(settings, batch.id)
 
     partial_from = next((p["n"] for p in pages if p.get("source") == "skipped"), None)
-    deadline = started + settings.SPLIT_TIME_BUDGET_S - (batch.detection_ms or 0) / 1000
+    deadline = started + settings.SPLIT_TIME_BUDGET_S - prior_ms / 1000
     for n in range(done + 1, batch.page_count + 1):
         if partial_from is None and time.monotonic() > deadline:
             # SPLIT_TIME_BUDGET_S: ab hier keine Texterkennung mehr; der
@@ -454,7 +485,8 @@ async def run_detection(
         page_ocr.append(entry)
         await _heartbeat(factory, job.id)
         if n % CHECKPOINT_EVERY == 0 or n == batch.page_count:
-            await _checkpoint(factory, batch.id, job.id, pages, page_ocr)
+            spent_ms = prior_ms + int((time.monotonic() - started) * 1000)
+            await _checkpoint(factory, batch.id, job.id, pages, page_ocr, spent_ms)
             if n < batch.page_count and should_pause():
                 logger.info("Queue pausiert — Erkennung von Stapel %s ruht nach Seite %d", batch.id, n)
                 job.status = JobStatus.PENDING
@@ -472,7 +504,7 @@ async def run_detection(
         )
         await _heartbeat(factory, job.id)
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    detection_ms = (batch.detection_ms or 0) + elapsed_ms
+    detection_ms = prior_ms + elapsed_ms
     cuts, uncertain = proposal_counts(proposal)
 
     if job.split_mode == SplitMode.AUTO.value and not cuts and not uncertain:

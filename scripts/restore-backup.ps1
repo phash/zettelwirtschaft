@@ -126,7 +126,9 @@ try {
         catch { throw "Dienst '$ServiceName' konnte nicht gestoppt werden - Restore abgebrochen (Datenbank unveraendert)." }
     }
 
-    foreach ($sfx in '-wal', '-shm') {
+    # '-journal': die App nutzt den Rollback-Journal-Modus. Ein nach einem Absturz
+    # liegengebliebenes Journal spielte SQLite in die wiederhergestellte DB zurueck.
+    foreach ($sfx in '-journal', '-wal', '-shm') {
         $side = "$dbPath$sfx"
         if (Test-Path $side) { Remove-Item -LiteralPath $side -Force }
     }
@@ -162,6 +164,21 @@ try {
         }
     } else {
         Write-Host 'Hinweis: DB-only-Backup (kein documents/) - nur die Datenbank wurde wiederhergestellt.'
+    }
+
+    if ($archiveDir) {
+        # Wartende Eingaenge und Stapel (ab 1.9.0 im Voll-Backup): liegen neben dem
+        # Archiv. Ohne sie zeigen Warteschlange und Aufteilungs-Editor ins Leere.
+        foreach ($name in 'uploads', 'split') {
+            $src = Join-Path $tmp $name
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            $dst = Join-Path (Split-Path -Parent ($archiveDir -replace '/', '\')) $name
+            if ((Test-Path -LiteralPath $dst) -and (Get-ChildItem -LiteralPath $dst -Force -ErrorAction SilentlyContinue)) {
+                Rename-Item -LiteralPath $dst -NewName "$name.pre-restore-$(Get-Date -Format yyyyMMdd_HHmmss)"
+            }
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+        }
     }
 
     Write-Host 'Starte Dienst...'

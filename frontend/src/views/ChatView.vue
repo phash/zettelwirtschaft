@@ -118,17 +118,16 @@ async function sendQuestion(text = null) {
     historyOffset.value += 2
     historyTotal.value += 2
   } catch (e) {
-    // Bei Abbruch und Zeitüberschreitung rechnet das Backend ggf. weiter und
-    // speichert die Antwort später im Verlauf — darauf hinweisen und das
-    // Nachladen anbieten, statt einen Fehler zu behaupten.
+    // Nach einem Abbruch oder einer Zeitüberschreitung verwirft das Backend die
+    // Antwort (api/chat.py) — nur eine schon fertige steht noch im Verlauf.
     let errorMsg
-    let mayStillAnswer = false
+    let canRetry = false
     if (e.code === 'ERR_CANCELED' || e.name === 'CanceledError') {
-      errorMsg = 'Anfrage abgebrochen. Falls der Assistent schon an der Antwort gearbeitet hat, kann sie später im Verlauf erscheinen.'
-      mayStillAnswer = true
+      errorMsg = 'Anfrage abgebrochen. Die Antwort wird nicht gespeichert – stelle die Frage bei Bedarf erneut.'
+      canRetry = true
     } else if (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT') {
-      errorMsg = 'Die Antwort dauert länger als erwartet. Der Assistent arbeitet im Hintergrund weiter — lade den Verlauf in ein paar Minuten neu.'
-      mayStillAnswer = true
+      errorMsg = 'Die Antwort hat zu lange gedauert und wurde verworfen. Bitte stelle die Frage erneut, wenn die KI weniger ausgelastet ist.'
+      canRetry = true
     } else if (e.response?.status === 503) {
       errorMsg = apiErrorMessage(e, 'Der KI-Assistent ist derzeit nicht verfügbar. Prüfe, ob Ollama und die Vektor-Datenbank laufen.')
     } else {
@@ -141,7 +140,7 @@ async function sendQuestion(text = null) {
       sources: [],
       created_at: new Date().toISOString(),
       isError: true,
-      offerReload: mayStillAnswer,
+      retryQuestion: canRetry ? q : null,
     })
   } finally {
     loading.value = false
@@ -264,12 +263,13 @@ onMounted(async () => {
           >
             <p class="text-sm whitespace-pre-wrap" :role="msg.isError ? 'alert' : undefined">{{ msg.content }}</p>
             <button
-              v-if="msg.offerReload"
+              v-if="msg.retryQuestion"
               type="button"
-              @click="loadHistory"
+              :disabled="loading"
+              @click="sendQuestion(msg.retryQuestion)"
               class="mt-2 text-xs text-primary-700 underline hover:text-primary-800"
             >
-              Verlauf neu laden
+              Frage erneut senden
             </button>
             <!-- Sources -->
             <div v-if="msg.sources?.length" class="mt-2 pt-2 border-t" :class="msg.role === 'user' ? 'border-primary-400' : 'border-gray-200'">

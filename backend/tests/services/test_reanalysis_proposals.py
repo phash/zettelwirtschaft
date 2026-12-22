@@ -29,6 +29,7 @@ from app.models.review_question import ReviewQuestion
 from app.services.reanalysis_service import (
     FieldChange,
     ProposalConflict,
+    ProposalNeedsDecision,
     apply_proposal,
     compute_changes,
     create_proposal,
@@ -296,7 +297,8 @@ async def test_partial_apply(db_session, test_session_factory, test_settings, fa
     }
     assert await _proposals(test_session_factory) == []
     assert await _audits(test_session_factory, doc_id) == [
-        {"applied": ["amount"], "rejected": ["document_type"], "model": test_settings.OLLAMA_MODEL},
+        {"applied": ["amount"], "rejected": ["document_type"], "model": test_settings.OLLAMA_MODEL,
+         "previous": {"amount": "10.00"}},
     ]
     assert vectorize_calls == [doc_id]
 
@@ -922,3 +924,85 @@ async def test_list_query_count_does_not_grow_with_proposals(
 
     assert (few, many) == (2, 7)
     assert many_queries == few_queries
+
+
+async def test_missing_ai_values_do_not_propose_fallbacks(db_session, test_session_factory, test_settings, fake_pipeline):
+    """Kein Dateiname/SONSTIGES/EUR als "neuer" Wert, wenn die KI dazu nichts liefert."""
+    scope = await _scope(db_session)
+    doc = await _doc(db_session, scope, currency="CHF")
+    fake_pipeline["result"] = make_analysis(title=None, document_type="???", currency=None, sender="Neu")
+    await _create(test_session_factory, doc.id, test_settings)
+    changes = await _changes(test_session_factory, doc.id, test_settings)
+    assert [c.field for c in changes] == ["issuer"]
+
+
+@pytest.mark.parametrize("tax_relevant, lost", [(True, True), (False, False)])
+async def test_empty_tax_category_is_loss_only_while_tax_relevant(
+    db_session, test_session_factory, test_settings, fake_pipeline, tax_relevant, lost,
+):
+    scope = await _scope(db_session)
+    doc = await _doc(db_session, scope)
+    fake_pipeline["result"] = make_analysis(tax_relevant=tax_relevant, tax_category=None, sender=None)
+    await _create(test_session_factory, doc.id, test_settings)
+    flags = {c.field: c.loses_value for c in await _changes(test_session_factory, doc.id, test_settings)}
+    assert flags["issuer"] is True
+    assert flags["tax_category"] is lost
+
+
+async def test_ocr_text_differing_only_in_whitespace_is_unchanged(
+    db_session, test_session_factory, test_settings, fake_pipeline, fake_ocr, tmp_path,
+):
+    scope = await _scope(db_session)
+    doc = await _doc(
+        db_session, scope, file_path=str(_archived_file(tmp_path)),
+        ocr_text="Rechnung der\n\nPraxis", ocr_confidence=0.8,
+    )
+    fake_ocr["result"] = _ocr_result("Rechnung der Praxis\n", 0.8)
+    outcome = await _create_ocr(test_session_factory, doc.id, test_settings)
+    assert outcome.status == "unchanged"
+
+
+async def test_apply_records_previous_values(db_session, test_session_factory, test_settings, fake_pipeline):
+    scope = await _scope(db_session)
+    doc = await _doc(db_session, scope)
+    fake_pipeline["result"] = make_analysis(amount=120.0)
+    await _create(test_session_factory, doc.id, test_settings)
+    await _apply(test_session_factory, doc.id, test_settings)
+    assert (await _audits(test_session_factory, doc.id))[-1]["previous"] == {"amount": "95.50"}
+
+
+async def test_bulk_apply_with_lost_date_stays_open(db_session, test_session_factory, test_settings, fake_pipeline):
+    """Kein Datum erkannt: das neu abgeleitete Steuerjahr gilt ohne neues Datum nicht —
+    der Vorschlag darf nicht leer "uebernommen" werden."""
+    fake_pipeline["result"] = make_analysis(document_date=None)
+    doc = await _doc(db_session, await _scope(db_session), document_date=date(2023, 5, 1), tax_year=2023)
+    doc_id = doc.id
+    await _create(test_session_factory, doc_id, test_settings)
+    async with test_session_factory() as session:
+        with pytest.raises(ProposalNeedsDecision):
+            await apply_proposal(session, doc_id, test_settings, keep_values=True)
+    assert len(await _proposals(test_session_factory)) == 1
+
+
+@pytest.mark.parametrize("edited, status, open_questions", [
+    (False, ReviewStatus.NEEDS_REVIEW, 1),
+    (True, ReviewStatus.OK, 0),  # vom Benutzer bewusst geleert: nicht erneut fragen
+])
+async def test_question_for_still_missing_amount(
+    db_session, test_session_factory, test_settings, fake_pipeline, edited, status, open_questions,
+):
+    """Pruefbedarf nie ohne sichtbare Frage."""
+    fake_pipeline["result"] = make_analysis(amount=None, needs_review=True, review_questions=[
+        {"question": "Wie hoch ist der Betrag?", "question_type": "extraction", "field_affected": "amount"},
+    ])
+    doc = await _doc(db_session, await _scope(db_session), amount=None, tags=["arzt"])
+    doc_id = doc.id
+    if edited:
+        await _user_audit(db_session, doc_id, AuditAction.UPDATED, {"amount": {"old": "5", "new": None}})
+        await db_session.commit()
+    await _create(test_session_factory, doc_id, test_settings)
+    assert await _apply(test_session_factory, doc_id, test_settings) == ["tags"]
+    assert (await _fresh_doc(test_session_factory, doc_id)).review_status == status
+    async with test_session_factory() as session:
+        questions = (await session.execute(select(ReviewQuestion))).scalars().all()
+    assert len(questions) == open_questions

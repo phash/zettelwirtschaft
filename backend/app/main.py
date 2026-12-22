@@ -78,6 +78,15 @@ async def lifespan(app: FastAPI):
             "PIN_CODE=xxxx, danach Dienst bzw. Backend-Container neu starten."
         )
 
+    # Umzug Docker -> Native bzw. Restore in einen anderen Datenordner: Pfade
+    # anpassen, bevor Recovery und Worker sie benutzen.
+    from app.services.path_rebase import rebase_stored_paths
+
+    try:
+        await rebase_stored_paths(async_session_factory, settings)
+    except Exception:
+        logger.exception("Dateipfade konnten nicht geprueft werden")
+
     # Stuck-Job-Recovery: durch den Neustart unterbrochene Jobs (PROCESSING)
     # zuruecksetzen — es gibt nur den einen In-Process-Worker.
     from app.services.queue_worker_service import recover_interrupted_jobs

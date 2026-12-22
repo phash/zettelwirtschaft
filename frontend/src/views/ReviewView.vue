@@ -3,6 +3,7 @@ import { ref, onMounted, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import DocTypeBadge from '../components/common/DocTypeBadge.vue'
 import ConfirmDialog from '../components/common/ConfirmDialog.vue'
+import YesNoAnswer from '../components/review/YesNoAnswer.vue'
 import ProposalDiff from '../components/reanalysis/ProposalDiff.vue'
 import ReanalysisProposals from '../components/reanalysis/ReanalysisProposals.vue'
 import {
@@ -14,6 +15,7 @@ import { useBackgroundTask } from '../composables/useBackgroundTask'
 import { useProposalActions } from '../composables/useProposalActions'
 import { typeLabels } from '../constants/documentTypes'
 import { formatDate, formatAmount } from '../utils/formatters'
+import { answerText, isYesNo, targetField } from '../utils/reviewAnswers'
 import { pluralize } from '../utils/pluralize'
 import { apiErrorMessage } from '../utils/apiErrors'
 
@@ -26,6 +28,7 @@ const currentDoc = ref(null)
 const currentId = ref(null)
 const reviewData = ref(null)
 const loadError = ref(false)
+const listError = ref(false)
 const answers = ref({})
 const currentQuestionIdx = ref(0)
 const showAcceptConfirm = ref(false)
@@ -107,8 +110,9 @@ const progress = computed(() => {
 // Nach jeder abschließenden Aktion (Bestätigen, So übernehmen, Re-Analyse)
 // wird neu geladen — so gibt es keinen veralteten Index mehr, der hinter das
 // Listenende zeigt, und neu eingetroffene Dokumente erscheinen sofort.
-async function loadReviewDocs() {
-  loading.value = true
+// keep: beim angezeigten Dokument bleiben (samt begonnener Antworten), solange es offen ist.
+async function loadReviewDocs({ keep = false } = {}) {
+  loading.value = documents.value.length === 0 || !keep
   try {
     documents.value = await getReviewDocuments()
     // Zurückgestellte IDs, die nicht mehr offen sind, aufräumen.
@@ -118,8 +122,14 @@ async function loadReviewDocs() {
       laterIds.value = pruned
       persistLater()
     }
-    await showFirstInQueue()
+    listError.value = false
+    if (keep && queue.value.some(d => String(d.id) === String(currentId.value))) {
+      await loadDoc(currentId.value, { keepAnswers: true })
+    } else {
+      await showFirstInQueue()
+    }
   } catch {
+    listError.value = true
     notify.error('Rückfragen konnten nicht geladen werden.')
   } finally {
     loading.value = false
@@ -144,7 +154,7 @@ function clearCurrent() {
   loadError.value = false
 }
 
-async function loadDoc(docId) {
+async function loadDoc(docId, { keepAnswers = false } = {}) {
   reanalysis.reset()
   proposal.value = null
   resetZoom()
@@ -154,7 +164,7 @@ async function loadDoc(docId) {
     const data = await getReviewDetail(docId)
     reviewData.value = data
     currentDoc.value = data
-    answers.value = {}
+    if (!keepAnswers) answers.value = {}
     currentQuestionIdx.value = 0
     // Springe zur ersten unbeantworteten Frage
     const firstOpen = questions.value.findIndex(q => !q.is_answered)
@@ -175,14 +185,40 @@ function retryLoad() {
   loadReviewDocs()
 }
 
-async function submitAnswer(question) {
-  const answer = answers.value[question.id]
-  if (!answer?.trim()) return
+// "Erkannte Daten" und ein offener Vorschlag hängen vom beantworteten Feld ab.
+async function refreshAfterAnswer(docId) {
   try {
-    const result = await answerReviewQuestion(question.id, answer)
+    const fresh = await getReviewDetail(docId)
+    if (String(currentId.value) !== String(docId) || !reviewData.value) return
+    reviewData.value.confident_fields = fresh.confident_fields
+    if (proposal.value) {
+      if (fresh.has_proposal) await loadProposal(docId)
+      else proposal.value = null
+    }
+  } catch {
+    // Antwort ist gespeichert; die Anzeige aktualisiert sich beim nächsten Laden
+  }
+}
+
+const answering = ref(false)
+
+// payload: Ja/Nein-Antwort aus YesNoAnswer, sonst der eingegebene Text
+async function submitAnswer(question, payload = null) {
+  if (answering.value) return
+  if (!payload) {
+    const answer = answers.value[question.id]
+    if (!answer?.trim()) return
+    payload = { answer }
+  }
+  answering.value = true
+  try {
+    const result = await answerReviewQuestion(question.id, payload)
     question.is_answered = true
-    question.answer = answer
-    notify.success('Antwort gespeichert.')
+    question.answer = answerText(payload)
+    notify.success(result.field_updated === false
+      ? 'Antwort gespeichert. Daten ändern sich dadurch nicht – bei Bedarf im Dokument korrigieren.'
+      : 'Antwort gespeichert.')
+    await refreshAfterAnswer(currentId.value)
 
     if (result.all_answered) {
       notify.success('Alle Fragen beantwortet!')
@@ -195,6 +231,8 @@ async function submitAnswer(question) {
     }
   } catch (e) {
     notify.error(apiErrorMessage(e, 'Fehler beim Speichern der Antwort.'))
+  } finally {
+    answering.value = false
   }
 }
 
@@ -263,7 +301,7 @@ const reanalysis = useBackgroundTask({
     }
     // Ohne Änderungen kann sich trotzdem der Prüfstatus geändert haben: Liste neu laden.
     notify.info(result?.message || 'Keine Änderungen.')
-    await loadReviewDocs()
+    await loadReviewDocs({ keep: true })
   },
   onError: (message) => notify.error(message),
 })
@@ -280,7 +318,7 @@ function doReanalyze() {
 const proposalActions = useProposalActions({
   onSettled: async ({ documentId, succeeded }) => {
     if (succeeded) {
-      await loadReviewDocs()
+      await loadReviewDocs({ keep: true })
       loadProposalCount()
     } else {
       await loadProposal(documentId)
@@ -359,7 +397,7 @@ function displayValue(fieldName) {
 function isFieldHighlighted(fieldKey) {
   const q = questions.value[currentQuestionIdx.value]
   if (!q || q.is_answered) return false
-  return q.field_affected === fieldKey
+  return targetField(q) === fieldKey
 }
 
 function questionTypeBadge(type) {
@@ -492,6 +530,11 @@ onMounted(() => {
       <div class="h-10 w-10 animate-spin rounded-full border-4 border-primary-200 border-t-primary-600"></div>
     </div>
 
+    <div v-else-if="listError && documents.length === 0" class="card text-center py-16" role="alert">
+      <p class="text-gray-600">Rückfragen konnten nicht geladen werden.</p>
+      <button type="button" class="btn-primary mt-4" @click="retryLoad">Erneut versuchen</button>
+    </div>
+
     <!-- Empty state -->
     <div v-else-if="documents.length === 0" class="card text-center py-16">
       <svg class="mx-auto h-16 w-16 text-green-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1" aria-hidden="true">
@@ -534,6 +577,12 @@ onMounted(() => {
         <!-- PDF: native viewer -->
         <div v-if="currentDoc.file_type === 'pdf'" class="aspect-[3/4] bg-gray-100">
           <iframe :src="fileUrl" class="h-full w-full" title="Vorschau"></iframe>
+        </div>
+        <!-- E-Mail-Text, TIFF: im Browser nicht als Bild darstellbar -->
+        <div v-else-if="!['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'].includes(currentDoc.file_type)"
+          class="bg-gray-50 p-4" data-testid="review-text-preview">
+          <p class="mb-2 text-xs text-gray-500">Keine Bildvorschau für diesen Dateityp – erkannter Text:</p>
+          <pre class="max-h-[60vh] overflow-auto whitespace-pre-wrap text-xs text-gray-700">{{ reviewData?.ocr_text || 'Kein Text erkannt.' }}</pre>
         </div>
         <!-- Image: zoom + pan -->
         <div v-else
@@ -644,14 +693,14 @@ onMounted(() => {
               <p v-if="q.explanation" class="text-xs text-gray-400 mb-2">{{ q.explanation }}</p>
 
               <!-- Kontext-Card: betroffenes Feld + erkannter Wert -->
-              <div v-if="q.field_affected && displayValue(q.field_affected) && !q.is_answered"
+              <div v-if="displayValue(targetField(q)) && !q.is_answered"
                 class="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 mb-2">
                 <div class="flex items-center gap-2 text-xs">
                   <svg class="h-3.5 w-3.5 text-amber-500 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                   <span class="text-amber-700">
-                    <span class="font-medium">{{ fieldLabels[q.field_affected] || q.field_affected }}:</span>{{ ' ' }}<span>{{ displayValue(q.field_affected) }}</span>
+                    <span class="font-medium">{{ fieldLabels[targetField(q)] || targetField(q) }}:</span>{{ ' ' }}<span>{{ displayValue(targetField(q)) }}</span>
                   </span>
                 </div>
               </div>
@@ -660,6 +709,15 @@ onMounted(() => {
               <div v-if="q.is_answered" class="rounded-lg bg-green-50 border border-green-200 p-3 text-sm text-green-700">
                 {{ q.answer }}
               </div>
+
+              <YesNoAnswer
+                v-else-if="isYesNo(q)"
+                :question="q"
+                :field-label="fieldLabels[targetField(q)]"
+                :labelledby="`review-q-${q.id}`"
+                :busy="answering"
+                @submit="submitAnswer(q, $event)"
+              />
 
               <!-- Antwort-Eingabe -->
               <div v-else class="space-y-2">

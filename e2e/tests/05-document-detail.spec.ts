@@ -195,7 +195,7 @@ test.describe('Document Detail', () => {
     }
   });
 
-  test('Suggested answers are offered as buttons and send the exact option', async ({ page }) => {
+  test('Scope suggestion: yes creates it, no asks for the right one', async ({ page }) => {
     // Vorschlags-Frage wie archive_service sie stellt — getipptes "ja" lief
     // frueher als Bereichsname ins Leere ("Ablagebereich „ja“ existiert nicht").
     const scopeQuestion = {
@@ -203,6 +203,8 @@ test.describe('Document Detail', () => {
       id: 'q-scope',
       question: "Die KI schlägt einen neuen Ablagebereich 'Versicherung' vor. Soll dieser erstellt werden?",
       field_affected: 'filing_scope',
+      target_field: 'filing_scope',
+      answer_mode: 'confirm' as const,
       suggested_answers: 'NEU: Versicherung|Privat',
     };
     const doc = { ...MOCK_DOCUMENT_WITH_QUESTIONS, review_questions: [scopeQuestion] };
@@ -212,12 +214,24 @@ test.describe('Document Detail', () => {
     );
     await page.goto(`/dokumente/${doc.id}`);
 
-    const suggestions = page.getByTestId('question-suggestions');
-    await expect(suggestions.getByRole('button')).toHaveText(['Versicherung (neu erstellen)', 'Privat']);
+    const box = page.getByTestId('yes-no-answer');
+    await box.getByRole('button', { name: 'Nein' }).click();
+    await expect(box.getByRole('button', { name: 'Beantworten' })).toBeDisabled();
+    await expect(box.getByRole('button', { name: /Versicherung/ })).toHaveCount(0);
+    await box.getByRole('button', { name: 'Privat' }).click();
+    await expect(box.getByLabel('Ablagebereich: Was ist richtig?')).toHaveValue('Privat');
 
     const answer = page.waitForRequest((r) => r.url().endsWith('/api/review/questions/q-scope/answer'));
-    await suggestions.getByRole('button', { name: 'Versicherung (neu erstellen)' }).click();
-    expect((await answer).postDataJSON()).toEqual({ answer: 'NEU: Versicherung' });
+    await box.getByRole('button', { name: 'Ja' }).click();
+    expect((await answer).postDataJSON()).toEqual({ confirmed: true });
+  });
+
+  test('Suggested answers are offered as buttons and send the exact option', async ({ page }) => {
+    await setupDocumentDetailMocks(page, MOCK_DOCUMENT_WITH_QUESTIONS);
+    await page.goto(`/dokumente/${MOCK_DOCUMENT_WITH_QUESTIONS.id}`);
+    const answer = page.waitForRequest((r) => r.url().endsWith('/api/review/questions/q-1/answer'));
+    await page.getByTestId('question-suggestions').first().getByRole('button', { name: 'Quittung' }).click();
+    expect((await answer).postDataJSON()).toEqual({ answer: 'Quittung' });
   });
 
   test('Filing scope dropdown lists all scopes with the current one selected', async ({ page }) => {

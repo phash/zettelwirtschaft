@@ -44,7 +44,7 @@ from app.services.search_service import (
     reindex_document_fts,
     remove_document_from_index,
 )
-from app.services.tax_year import ensure_tax_year
+from app.services.tax_year import ensure_tax_year, follow_date_change
 from app.services.vectorize_service import METADATA_CHUNK_FIELDS
 from app.services.upload_service import discard_upload, process_upload_stream
 
@@ -292,6 +292,7 @@ async def update_document(
         if new_scope is None:
             raise HTTPException(status_code=422, detail="Ablagebereich nicht gefunden")
 
+    old_date = document.document_date
     changes = {}
     for field, value in values.items():
         old_value = getattr(document, field)
@@ -304,6 +305,8 @@ async def update_document(
 
     # Steuerrelevant ohne Jahr -> Jahr ableiten (abgeleitet, keine Benutzer-
     # Eingabe: bewusst nicht im AuditLog, damit eine Re-Analyse es aendern darf).
+    if "tax_year" not in values:
+        await follow_date_change(db, document, old_date)
     ensure_tax_year(document)
 
     db.add(AuditLog(

@@ -60,7 +60,18 @@ class TaxCategory(str, enum.Enum):
     HANDWERKERLEISTUNGEN = "Handwerkerleistungen"
     HAUSHALTSNAHE_DIENSTLEISTUNGEN = "Haushaltsnahe_Dienstleistungen"
     VORSORGEAUFWENDUNGEN = "Vorsorgeaufwendungen"
+    KINDERBETREUUNG = "Kinderbetreuung"
+    SPENDEN = "Spenden"
+    ENERGETISCHE_SANIERUNG = "Energetische_Sanierung"
+    VERMIETUNG = "Vermietung"
+    BETRIEBSAUSGABEN = "Betriebsausgaben"
+    EINKUENFTE = "Einkuenfte"
+    KAPITALERTRAEGE = "Kapitalertraege"
     KEINE = "Keine"
+
+
+# Einnahmen-Nachweise: gehoeren ins Steuerpaket, aber nicht in die Summe der Ausgaben.
+INCOME_TAX_CATEGORIES = frozenset({TaxCategory.EINKUENFTE, TaxCategory.KAPITALERTRAEGE})
 
 
 class Document(Base):

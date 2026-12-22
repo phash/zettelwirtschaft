@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { getTaxSummary, getTaxYears, exportTaxPackage, getTaxValidation } from '../services/api'
 import { useNotificationStore } from '../stores/notifications'
 import { useFilingScopes } from '../composables/useFilingScopes'
@@ -37,6 +37,14 @@ async function loadYears() {
 
 // Sequenz-Token: bei schnellem Jahres-/Bereichswechsel gewinnt die jüngste Anfrage.
 let loadSeq = 0
+
+// Einnahmen (Lohn, Kapitalerträge) und Fremdwährungen zählen nicht zur Summe.
+const totalLabel = computed(() => {
+  const notes = []
+  if (nonEurDocuments.value.length) notes.push('nur EUR')
+  if (summary.value?.categories.some((c) => c.in_total === false)) notes.push('ohne Einnahmen')
+  return notes.length ? `Gesamtbetrag (${notes.join(', ')})` : 'Gesamtbetrag'
+})
 
 async function loadSummary() {
   const seq = ++loadSeq
@@ -79,8 +87,10 @@ watch([selectedYear, selectedScope], () => {
 
 onMounted(async () => {
   await Promise.all([ensureScopesLoaded(), loadYears()])
-  await loadSummary()
+  await nextTick()  // Jahr aus loadYears() soll den Watcher nicht auslösen
+  // Vor dem Laden: eine Filterwahl währenddessen ginge sonst verloren.
   initialLoadDone = true
+  await loadSummary()
 })
 </script>
 
@@ -118,7 +128,7 @@ onMounted(async () => {
       <!-- Stats -->
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <StatCard label="Belege" :value="summary.total_documents" icon="document" />
-        <StatCard :label="nonEurDocuments.length ? 'Gesamtbetrag (nur EUR)' : 'Gesamtbetrag'" :value="formatAmount(summary.total_amount)" icon="currency" />
+        <StatCard :label="totalLabel" :value="formatAmount(summary.total_amount)" icon="currency" />
         <StatCard label="Kategorien" :value="summary.categories.length" icon="folder" />
       </div>
 
@@ -169,14 +179,14 @@ onMounted(async () => {
             <div class="flex items-center justify-between">
               <div>
                 <h3 class="text-sm font-semibold text-gray-900">{{ cat.label }}</h3>
-                <p class="text-xs text-gray-500 mt-0.5">{{ pluralize(cat.document_count, 'Beleg', 'Belege') }}</p>
+                <p class="text-xs text-gray-500 mt-0.5">{{ pluralize(cat.document_count, 'Beleg', 'Belege') }}<template v-if="cat.in_total === false"> · Einnahmen, nicht im Gesamtbetrag</template></p>
               </div>
               <div class="text-right">
                 <p class="text-lg font-semibold text-gray-900">{{ formatAmount(cat.total_amount) }}</p>
               </div>
             </div>
             <!-- Anteilsbalken -->
-            <div class="mt-3 h-2 rounded-full bg-gray-100 overflow-hidden">
+            <div v-if="cat.in_total !== false" class="mt-3 h-2 rounded-full bg-gray-100 overflow-hidden">
               <div
                 class="h-full rounded-full bg-primary-500"
                 :style="{ width: Math.max(2, summary.total_amount ? (cat.total_amount / summary.total_amount) * 100 : 0) + '%' }"

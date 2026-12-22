@@ -122,6 +122,12 @@ class TestSuggestEndpoint:
         data = resp.json()
         assert len(data["suggestions"]) >= 1
 
+    async def test_umlauts_are_case_insensitive(self, client, db_session: AsyncSession):
+        await _create_doc(db_session, file_hash="h1", issuer="MÜLLER Bäckerei")
+        await db_session.commit()
+        assert (await client.get("/api/search/suggest", params={"q": "müll"})).json()["suggestions"]
+        assert (await client.get("/api/search", params={"issuer": "müller bÄ"})).json()["total"] == 1
+
     async def test_suggest_too_short(self, client):
         resp = await client.get("/api/search/suggest?q=a")
         assert resp.status_code == 422

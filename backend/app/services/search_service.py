@@ -297,8 +297,8 @@ async def search_documents(
         conditions.append((None, "d.amount <= :amount_max"))
         params["amount_max"] = amount_max
     if issuer:
-        conditions.append((None, "d.issuer LIKE :issuer_filter ESCAPE '\\'"))
-        params["issuer_filter"] = _like_pattern(issuer)
+        conditions.append((None, "casefold(d.issuer) LIKE :issuer_filter ESCAPE '\\'"))
+        params["issuer_filter"] = _like_pattern(issuer.casefold())
     if tax_relevant is not None:
         conditions.append((None, "d.tax_relevant = :tax_relevant"))
         params["tax_relevant"] = tax_relevant
@@ -492,12 +492,12 @@ async def suggest(
         return []
 
     suggestions: list[str] = []
-    pattern = _like_pattern(query)
+    pattern = _like_pattern(query.casefold())
 
     issuer_result = await session.execute(
         text("""
             SELECT DISTINCT issuer FROM documents
-            WHERE issuer LIKE :pattern ESCAPE '\\' AND status != 'DELETED'
+            WHERE casefold(issuer) LIKE :pattern ESCAPE '\\' AND status != 'DELETED'
             ORDER BY issuer
             LIMIT :limit
         """),
@@ -515,7 +515,7 @@ async def suggest(
                 SELECT DISTINCT t.name FROM tags t
                 JOIN document_tags dt ON dt.tag_id = t.id
                 JOIN documents d ON d.id = dt.document_id
-                WHERE t.name LIKE :pattern ESCAPE '\\' AND d.status != 'DELETED'
+                WHERE casefold(t.name) LIKE :pattern ESCAPE '\\' AND d.status != 'DELETED'
                 ORDER BY t.name
                 LIMIT :limit
             """),
@@ -529,7 +529,7 @@ async def suggest(
         title_result = await session.execute(
             text("""
                 SELECT DISTINCT title FROM documents
-                WHERE title LIKE :pattern ESCAPE '\\' AND status != 'DELETED'
+                WHERE casefold(title) LIKE :pattern ESCAPE '\\' AND status != 'DELETED'
                 ORDER BY title
                 LIMIT :limit
             """),

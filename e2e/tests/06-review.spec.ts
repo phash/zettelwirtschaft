@@ -99,6 +99,36 @@ test.describe('Review System', () => {
     await expect.poll(() => answers).toEqual(['99,95 EUR']);
   });
 
+  test('Yes/no question: yes is enough, no requires the right value', async ({ page }) => {
+    const yesNo = (id: string, question: string) => ({
+      ...MOCK_DOCUMENT_WITH_QUESTIONS.review_questions[0],
+      id, question, question_type: null, suggested_answers: null, field_affected: null,
+      answer_mode: 'confirm' as const, target_field: 'issuer',
+    });
+    await setupReviewMocks(page, [{
+      ...MOCK_DOCUMENT_WITH_QUESTIONS,
+      review_questions: [yesNo('q-a', 'Ist der Absender korrekt?'), yesNo('q-b', 'Stimmt der Aussteller?')],
+    }]);
+    const sent: unknown[] = [];
+    await page.route('**/api/review/questions/*/answer', (route) => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true, all_answered: sent.length === 2, field_updated: true } });
+    });
+    await page.goto('/pruefen');
+
+    await page.getByRole('group', { name: 'Ist der Absender korrekt?' }).getByRole('button', { name: 'Ja' }).click();
+    await expect.poll(() => sent).toEqual([{ confirmed: true }]);
+
+    const box = page.getByTestId('yes-no-answer');
+    await expect(box).toHaveCount(1);
+    await box.getByRole('button', { name: 'Nein' }).click();
+    await expect(box.getByRole('button', { name: 'Beantworten' })).toBeDisabled();
+    await box.getByLabel('Aussteller: Was ist richtig?').fill('Beispiel GmbH');
+    await box.getByRole('button', { name: 'Beantworten' }).click();
+    await expect.poll(() => sent.at(-1)).toEqual({ confirmed: false, answer: 'Beispiel GmbH' });
+    await expect(page.getByText('Nein: Beispiel GmbH')).toBeVisible();
+  });
+
   test('"So übernehmen" with open questions asks first, then accepts the AI result', async ({ page }) => {
     const approved: string[] = [];
     await page.route('**/api/review/documents/*/accept', (route) => {

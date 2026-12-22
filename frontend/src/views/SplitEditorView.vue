@@ -3,7 +3,7 @@
 // zwischen zwei Seiten ein Uebergangs-Marker (Schnitt / unsicher / kein Schnitt).
 // Klick oder Leertaste schaltet, Pfeiltasten wandern zwischen den Markern.
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import ConfirmDialog from '../components/common/ConfirmDialog.vue'
 import {
   getSplitBatch,
@@ -147,9 +147,49 @@ function isUnrecognized(n) {
   return batch.value?.partial_from && n >= batch.value.partial_from
 }
 
+// Eigene Schnitte/Ausschlüsse, die noch nicht bestätigt sind.
+const isDirty = computed(() => editable.value && !!batch.value && editState() !== initialState.value)
+const initialState = ref('')
+const sorted = (set) => [...set].sort((a, b) => a - b)
+
+function editState() {
+  return JSON.stringify([sorted(cuts.value), sorted(excluded.value)])
+}
+
+const showLeaveDialog = ref(false)
+let leaveResolve = null
+
+function resolveLeave(ok) {
+  showLeaveDialog.value = false
+  leaveResolve?.(ok)
+  leaveResolve = null
+}
+
+// Eigene Aktionen (behalten, verwerfen, Stapel weg) verlassen die Seite ohne Rückfrage.
+let skipLeaveGuard = false
+
+function leaveTo(path, { replace = false } = {}) {
+  skipLeaveGuard = true
+  return router.push({ path, replace }).finally(() => { skipLeaveGuard = false })
+}
+
+onBeforeRouteLeave(() => {
+  if (!isDirty.value || skipLeaveGuard) return true
+  leaveResolve?.(false)
+  return new Promise((resolve) => {
+    leaveResolve = resolve
+    showLeaveDialog.value = true
+  })
+})
+
+function onBeforeUnload(e) {
+  if (isDirty.value) e.preventDefault()
+}
+
 function initFromBatch(data) {
   cuts.value = new Set((data.boundaries || []).filter((b) => b.decision === 'cut').map((b) => b.after_page))
   excluded.value = new Set(data.excluded || [])
+  initialState.value = editState()
   focusedMarker.value = 1
 }
 
@@ -180,7 +220,7 @@ async function load({ keepEdits = false } = {}) {
   } catch (e) {
     if (e.response?.status === 404) {
       notify.error('Stapel nicht gefunden – er wurde möglicherweise verworfen.')
-      router.replace('/')
+      leaveTo('/', { replace: true })
       return
     }
     loadError.value = true
@@ -287,10 +327,10 @@ async function handleKeepWhole() {
     await keepSplitWhole(batch.value.id, batch.value.version)
     if (batch.value.origin === 'MANUAL' && batch.value.source_document_id) {
       notify.success('Das Dokument bleibt unverändert.')
-      router.push(`/dokumente/${batch.value.source_document_id}`)
+      leaveTo(`/dokumente/${batch.value.source_document_id}`)
     } else {
       notify.success('Wird als ein Dokument verarbeitet.')
-      router.push('/')
+      leaveTo('/')
     }
   } catch (e) {
     if (!handleConflict(e)) notify.error(apiErrorMessage(e, 'Aktion fehlgeschlagen.'))
@@ -306,7 +346,7 @@ async function handleDiscard() {
   try {
     await discardSplit(batch.value.id, batch.value.version)
     notify.success('Stapel verworfen.')
-    router.push('/')
+    leaveTo('/')
   } catch (e) {
     if (!handleConflict(e)) notify.error(apiErrorMessage(e, 'Verwerfen fehlgeschlagen.'))
   } finally {
@@ -378,8 +418,12 @@ function onPreviewKeydown(e) {
 
 watch(() => props.batchId, () => reload())
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener('beforeunload', onBeforeUnload)
+  load()
+})
 onUnmounted(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
   unmounted = true
   clearPoll()
 })
@@ -665,6 +709,17 @@ onUnmounted(() => {
       confirm-text="Trotzdem schneiden"
       @confirm="confirmDuplexCut"
       @cancel="pendingDuplexCut = null"
+    />
+
+    <ConfirmDialog
+      :show="showLeaveDialog"
+      title="Ungespeicherte Aufteilung"
+      message="Deine Schnitte sind noch nicht bestätigt und gehen verloren. Seite trotzdem verlassen?"
+      confirm-text="Verwerfen und verlassen"
+      cancel-text="Weiter bearbeiten"
+      :danger="true"
+      @confirm="resolveLeave(true)"
+      @cancel="resolveLeave(false)"
     />
 
     <ConfirmDialog

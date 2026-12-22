@@ -6,6 +6,8 @@ Muster des 44-seitigen Beispiel-Stapels) — keine echten Scans, keine
 Personendaten im Repo.
 """
 
+from unittest.mock import patch
+
 import pytest
 
 from app.services import split_weights as W
@@ -322,3 +324,30 @@ class TestExtractFeatures:
         a = extract_features("Beispiel AG Seite 1\nInhalt")["header"]
         b = extract_features("Beispiel AG Seite 2\nInhalt")["header"]
         assert a == b
+
+
+@pytest.mark.parametrize("text, confidence, blank", [
+    ("Gesamtbetrag Euro", 0.9, False),
+    ("Gesamtbetrag Euro", 0.3, True),  # Durchdruck: unsicher gelesen
+    (". - ,", 0.9, True),
+])
+def test_faint_page_is_read_before_it_counts_as_blank(tmp_path, test_settings, text, confidence, blank):
+    """Kurze letzte Seite (eine Zeile) lag unter SPLIT_BLANK_INK und ging verloren."""
+    from reportlab.pdfgen import canvas
+
+    from app.services import pdf_split_service, split_detection_service
+    from app.services.ocr_service import PageText
+
+    path = tmp_path / "kurz.pdf"
+    pdf = canvas.Canvas(str(path))
+    pdf.rect(100, 700, 60, 10, fill=1, stroke=0)  # Tinte ohne Textebene
+    pdf.save()
+    with patch("app.services.ocr_service.ocr_page_image",
+               return_value=PageText(page_number=1, text=text, confidence=confidence)), \
+         patch("app.services.ocr_service.render_pdf_page_for_ocr", return_value=object()):
+        features, entry = split_detection_service.analyze_page(
+            path, 1, pdf_split_service.pdf_page_geometry(path)[0], None, tmp_path, test_settings,
+        )
+    assert 0.0005 <= features["ink"] < test_settings.SPLIT_BLANK_INK
+    assert features["blank"] is blank
+    assert entry["text"] == ("" if blank else text)

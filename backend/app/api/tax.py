@@ -1,7 +1,6 @@
 """Steuerpaket-Export API."""
 
 import logging
-from datetime import date
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -23,7 +22,8 @@ router = APIRouter(tags=["tax"])
 
 
 def _validate_year(year: int) -> None:
-    if year < 2000 or year > date.today().year + 1:
+    # Gleicher Bereich wie DocumentUpdate.tax_year — /tax/years bietet jedes gespeicherte Jahr an.
+    if not 1900 <= year <= 2100:
         raise HTTPException(400, "Ungültiges Jahr")
 
 

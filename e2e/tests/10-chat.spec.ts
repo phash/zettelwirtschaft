@@ -134,7 +134,7 @@ test.describe('KI-Assistent (Chat)', () => {
     await page.getByRole('button', { name: 'Anfrage abbrechen' }).click();
 
     await expect(page.getByRole('alert').filter({ hasText: 'Anfrage abgebrochen.' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Verlauf neu laden' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Frage erneut senden' })).toBeVisible();
     await expect(chatInput(page)).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Anfrage abbrechen' })).toHaveCount(0);
   });
@@ -149,7 +149,7 @@ test.describe('KI-Assistent (Chat)', () => {
     await chatInput(page).fill('Frage');
     await chatInput(page).press('Enter');
     await expect(page.getByRole('alert').filter({ hasText: 'Vektor-Datenbank nicht erreichbar' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Verlauf neu laden' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Frage erneut senden' })).toHaveCount(0);
   });
 
   test('Input has max length constraint', async ({ page }) => {

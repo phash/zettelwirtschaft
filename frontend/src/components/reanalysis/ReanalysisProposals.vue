@@ -40,6 +40,9 @@ const FALLBACK_LABELS = {
 const items = ref([])
 const total = ref(0)
 const fieldCounts = ref({})
+// Neuester angezeigter Vorschlag: Sammel-Aktionen gelten nur bis dahin. Ein
+// laufender Massenlauf legt sonst ungesehene Vorschläge nach.
+const newestCreatedAt = ref(null)
 const labels = ref({})
 const field = ref('')
 const page = ref(1)
@@ -51,9 +54,10 @@ const bulkBusy = ref(false)
 
 const applyAll = useBackgroundTask({
   onSuccess: (result) => {
-    const { applied = 0, conflicts = 0, errors = 0 } = result ?? {}
+    const { applied = 0, conflicts = 0, errors = 0, undecided = 0 } = result ?? {}
     const failed = errors > 0 ? `, ${errors} fehlgeschlagen` : ''
-    notify.success(`${applied} übernommen, ${conflicts} mit Konflikt${failed}`)
+    const open = undecided > 0 ? `, ${undecided} offen (bitte einzeln entscheiden)` : ''
+    notify.success(`${applied} übernommen, ${conflicts} mit Konflikt${failed}${open}`)
     refresh()
   },
   onError: (message) => {
@@ -80,7 +84,7 @@ const confirmMessage = computed(() => {
   const count = pluralize(total.value, 'Vorschlag', 'Vorschläge')
   const scope = field.value ? ` (Dokumente mit Änderung an „${fieldLabel.value}“)` : ''
   return confirmAction.value === 'apply'
-    ? `${count}${scope}: Alle Änderungen dieser Vorschläge werden in die Dokumente übernommen, nicht nur die des gewählten Feldes.`
+    ? `${count}${scope}: Alle Änderungen dieser Vorschläge werden in die Dokumente übernommen, nicht nur die des gewählten Feldes. Vorhandene Werte, zu denen die neue Analyse nichts erkannt hat, bleiben erhalten.`
     : `${count}${scope} werden verworfen. Die Dokumente bleiben unverändert.`
 })
 
@@ -98,6 +102,7 @@ async function load() {
     items.value = data.items
     total.value = data.total
     fieldCounts.value = data.field_counts ?? {}
+    newestCreatedAt.value = data.newest_created_at ?? null
     // Gewählter Filter ohne Vorschläge (alle erledigt): zurück zu "Alle Felder".
     if (field.value && !fieldCounts.value[field.value]) {
       field.value = ''
@@ -139,13 +144,14 @@ async function confirmBulk() {
   const action = confirmAction.value
   confirmAction.value = null
   const selected = field.value || null
+  const until = newestCreatedAt.value
   if (action === 'apply') {
-    await applyAll.start(() => applyAllProposals(selected))
+    await applyAll.start(() => applyAllProposals(selected, until))
     return
   }
   bulkBusy.value = true
   try {
-    const { discarded } = await discardAllProposals(selected)
+    const { discarded } = await discardAllProposals(selected, until)
     notify.success(`${pluralize(discarded, 'Vorschlag', 'Vorschläge')} verworfen.`)
   } catch (e) {
     notify.error(apiErrorMessage(e, 'Vorschläge konnten nicht verworfen werden.'))

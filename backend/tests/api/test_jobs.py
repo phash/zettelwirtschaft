@@ -152,9 +152,12 @@ class TestDismissJob:
         upload = Path(test_settings.UPLOAD_DIR) / "x_dup.pdf"
         upload.write_bytes(b"%PDF")
         job = await _job(db_session, upload, status=JobStatus.FAILED, error_code=JOB_ERROR_DUPLICATE)
+        thumbnail = Path(test_settings.THUMBNAIL_DIR) / f"{job.id}.png"
+        thumbnail.parent.mkdir(parents=True, exist_ok=True)
+        thumbnail.write_bytes(b"png")
 
         assert (await client.delete(f"/api/jobs/{job.id}")).status_code == 204
-        assert not upload.exists()
+        assert not upload.exists() and not thumbnail.exists()
         assert (await client.get(f"/api/documents/{job.id}/status")).status_code == 404
 
     async def test_dismiss_never_deletes_outside_upload_dir(

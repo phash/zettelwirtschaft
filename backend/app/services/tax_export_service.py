@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.normalize import DOCUMENT_TYPE_LABELS, enum_value, normalize_currency
 from app.core.text_utils import transliterate_ascii
-from app.models.document import Document, DocumentStatus, ReviewStatus, TaxCategory
+from app.models.document import Document, DocumentStatus, ReviewStatus, INCOME_TAX_CATEGORIES, TaxCategory
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,13 @@ TAX_CATEGORY_LABELS: dict[str, str] = {
     TaxCategory.HANDWERKERLEISTUNGEN: "Handwerkerleistungen",
     TaxCategory.HAUSHALTSNAHE_DIENSTLEISTUNGEN: "Haushaltsnahe Dienstleistungen",
     TaxCategory.VORSORGEAUFWENDUNGEN: "Vorsorgeaufwendungen",
+    TaxCategory.KINDERBETREUUNG: "Kinderbetreuung",
+    TaxCategory.SPENDEN: "Spenden",
+    TaxCategory.ENERGETISCHE_SANIERUNG: "Energetische Sanierung",
+    TaxCategory.VERMIETUNG: "Vermietung (Ausgaben)",
+    TaxCategory.BETRIEBSAUSGABEN: "Betriebsausgaben",
+    TaxCategory.EINKUENFTE: "Einkünfte (Lohn, Rente)",
+    TaxCategory.KAPITALERTRAEGE: "Kapitalerträge",
     TaxCategory.KEINE: "Sonstige steuerrelevante Belege",
 }
 
@@ -137,7 +144,8 @@ async def get_tax_summary(session: AsyncSession, year: int, filing_scope_id: str
             warnings.append(f"Dokument '{doc.title}' hat keinen Betrag.")
         elif currency == EXPORT_CURRENCY:
             bucket["total"] += doc.amount
-            total_amount += doc.amount
+            if cat not in INCOME_TAX_CATEGORIES:
+                total_amount += doc.amount
         else:
             non_eur.append({
                 "id": doc.id,
@@ -157,6 +165,7 @@ async def get_tax_summary(session: AsyncSession, year: int, filing_scope_id: str
             "label": category_label(cat_key),
             "document_count": categories[cat_key]["count"],
             "total_amount": categories[cat_key]["total"].quantize(_CENT, rounding=ROUND_HALF_UP),
+            "in_total": cat_key not in INCOME_TAX_CATEGORIES,
         }
         for cat_key in TaxCategory
         if cat_key in categories
@@ -321,7 +330,7 @@ def _build_zip_sync(
     all_rows: list[dict] = []
     missing: list[str] = []
 
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
         cat_index = 1
         for cat_key in TaxCategory:
             cat_docs = by_category.get(cat_key)
@@ -358,6 +367,7 @@ def _build_zip_sync(
                     "Hinweis": note,
                     # nur fuer das PDF
                     "_amount": doc["amount"],
+                    "_income": cat_key in INCOME_TAX_CATEGORIES,
                 }
                 cat_rows.append(row)
             all_rows.extend(cat_rows)
@@ -418,9 +428,11 @@ def _create_overview_pdf(year: int, all_rows: list[dict], missing: list[str]) ->
     elements.append(Paragraph(f"Steuerbelege {year}", title_style))
     elements.append(Spacer(1, 0.5 * cm))
 
+    expenses = [r for r in all_rows if not r.get("_income")]
+    total_label = "Gesamtbetrag" if len(expenses) == len(all_rows) else "Gesamtbetrag ohne Einnahmen"
     elements.append(Paragraph(
         f"Anzahl: {count_label(len(all_rows))} | "
-        f"Gesamtbetrag: {format_amount_de(_eur_total(all_rows))} {EXPORT_CURRENCY}",
+        f"{total_label}: {format_amount_de(_eur_total(expenses))} {EXPORT_CURRENCY}",
         styles["Normal"],
     ))
 

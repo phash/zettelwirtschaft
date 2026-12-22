@@ -226,8 +226,9 @@ export async function getReviewDetail(documentId) {
   return data
 }
 
-export async function answerReviewQuestion(questionId, answer) {
-  const { data } = await api.post(`/review/questions/${questionId}/answer`, { answer })
+// payload: { answer } oder bei Ja/Nein-Fragen { confirmed, answer? }
+export async function answerReviewQuestion(questionId, payload) {
+  const { data } = await api.post(`/review/questions/${questionId}/answer`, payload)
   return data
 }
 
@@ -552,13 +553,13 @@ export async function getProposals(params = {}) {
 }
 
 // Sammel-Uebernahme laeuft als Hintergrund-Vorgang (202 + Task).
-export async function applyAllProposals(field = null) {
-  const { data } = await api.post('/reanalysis/proposals/apply-all', { field })
+export async function applyAllProposals(field = null, createdUntil = null) {
+  const { data } = await api.post('/reanalysis/proposals/apply-all', { field, created_until: createdUntil })
   return data
 }
 
-export async function discardAllProposals(field = null) {
-  const { data } = await api.post('/reanalysis/proposals/discard-all', { field })
+export async function discardAllProposals(field = null, createdUntil = null) {
+  const { data } = await api.post('/reanalysis/proposals/discard-all', { field, created_until: createdUntil })
   return data
 }
 
@@ -574,6 +575,12 @@ export async function startReanalysisRun(body) {
 
 export async function getCurrentReanalysisRun() {
   const { data } = await api.get('/reanalysis/runs/current')
+  return data
+}
+
+// Neuer Lauf nur mit den fehlgeschlagenen Dokumenten eines beendeten Laufs.
+export async function retryFailedReanalysisRun(runId) {
+  const { data } = await api.post(`/reanalysis/runs/${runId}/retry-failed`)
   return data
 }
 

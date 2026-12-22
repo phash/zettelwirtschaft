@@ -7,16 +7,18 @@ hier werden sie angezeigt, uebernommen und verworfen — einzeln oder gesammelt.
 """
 
 import logging
+from collections.abc import Awaitable
 from dataclasses import asdict
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.documents import build_document_response
 from app.config import Settings, get_settings
 from app.database import get_db, get_session_factory
+from app.models.reanalysis import ReanalysisRun
 from app.schemas.background_task import TaskResponse
 from app.schemas.document import DocumentResponse
 from app.schemas.reanalysis import (
@@ -30,11 +32,13 @@ from app.schemas.reanalysis import (
     RunRequest,
     RunResponse,
 )
+from app.services import vectorize_service
 from app.services.reanalysis_run_service import (
     RunConflictError,
     RunStateError,
     current_run,
     preview_run,
+    retry_failed,
     run_summary,
     set_run_status,
     start_run,
@@ -45,6 +49,7 @@ from app.services.reanalysis_service import (
     TEXT_ONLY_FIELDS,
     FieldChange,
     ProposalConflict,
+    ProposalNeedsDecision,
     ProposalNotFound,
     VisibleProposal,
     apply_proposal,
@@ -75,10 +80,17 @@ def _matches(item: VisibleProposal, field: str | None) -> bool:
     return field not in TEXT_ONLY_FIELDS and any(change.field == field for change in item.changes)
 
 
+def _confirmed(item: VisibleProposal, body: BulkProposalRequest | None) -> bool:
+    """Nur Vorschlaege, die der Benutzer beim Bestaetigen schon sehen konnte."""
+    until = body.created_until if body is not None else None
+    return until is None or item.proposal.created_at <= until
+
+
 def _change_response(change: FieldChange) -> FieldChangeResponse:
     return FieldChangeResponse(
         field=change.field, label=FIELD_LABELS.get(change.field, change.field),
         old=change.old, new=change.new, without_new_date=change.without_new_date,
+        loses_value=change.loses_value,
     )
 
 
@@ -87,6 +99,7 @@ def _proposal_response(item: VisibleProposal) -> ProposalResponse:
     return ProposalResponse(
         document_id=item.document.id,
         document_title=item.document.title,
+        currency=item.document.currency,
         model=proposal.model,
         with_ocr=proposal.with_ocr,
         ocr_note=proposal.ocr_note,
@@ -120,6 +133,7 @@ async def list_proposals(
     start = (page - 1) * page_size
     return ProposalListResponse(
         items=[_proposal_response(item) for item in matching[start:start + page_size]],
+        newest_created_at=max((item.proposal.created_at for item in matching), default=None),
         total=len(matching),
         field_counts=field_counts,
     )
@@ -143,6 +157,7 @@ async def get_proposal(
 @router.post("/reanalysis/proposals/{document_id}/apply", response_model=DocumentResponse)
 async def apply_document_proposal(
     document_id: str,
+    background_tasks: BackgroundTasks,
     body: ApplyRequest | None = None,
     session: AsyncSession = Depends(get_db, scope="function"),
     settings: Settings = Depends(get_settings),
@@ -156,16 +171,21 @@ async def apply_document_proposal(
         for name in fields:
             _validated_field(name)
     try:
-        await apply_proposal(
+        applied = await apply_proposal(
             session, document_id, settings,
             set(fields) if fields is not None else None,
-            session_factory=session_factory,
+            revectorize=False,
         )
     except ProposalNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except ProposalConflict as exc:
         raise HTTPException(409, exc.message) from exc
 
+    if applied:
+        # Nach der Antwort: Embeddings koennen laenger dauern als das Client-Timeout.
+        background_tasks.add_task(
+            vectorize_service.revectorize_document_safe, document_id, settings, session_factory,
+        )
     # apply_proposal aendert Tags/Garantie ueber die Junction-Tabellen: die
     # Beziehungen der Session sind veraltet und werden neu geladen.
     session.expire_all()
@@ -201,25 +221,30 @@ async def apply_all_proposals(
     Pro Dokument eigene Session; ein Konflikt (z.B. fehlende Datei) wird
     gezaehlt und bricht den Lauf nicht ab, ebenso unerwartete Fehler (``errors``).
     Der Feldfilter waehlt nur die Dokumente aus; uebernommen werden dann alle
-    aktuellen Aenderungen des Vorschlags. Ergebnis: ``{"applied", "conflicts", "errors"}``.
+    aktuellen Aenderungen des Vorschlags — ausser solchen, die einen vorhandenen
+    Wert leeren (``loses_value``). Besteht ein Vorschlag nur daraus, bleibt er
+    offen (``undecided``). Ergebnis: ``{"applied", "conflicts", "errors", "undecided"}``.
     """
     field = _validated_field(body.field if body is not None else None)
     document_ids = [
         item.document.id
         for item in await list_visible_proposals(session, settings)
-        if _matches(item, field)
+        if _matches(item, field) and _confirmed(item, body)
     ]
 
     async def work(ctx: TaskContext) -> dict:
-        applied = conflicts = errors = 0
+        applied = conflicts = errors = undecided = 0
         total = len(document_ids)
         for index, document_id in enumerate(document_ids, start=1):
             async with ctx.session_factory() as doc_session:
                 try:
                     await apply_proposal(
                         doc_session, document_id, settings, session_factory=ctx.session_factory,
+                        keep_values=True,
                     )
                     applied += 1
+                except ProposalNeedsDecision:
+                    undecided += 1
                 except ProposalConflict:
                     conflicts += 1
                 except ProposalNotFound:
@@ -228,7 +253,7 @@ async def apply_all_proposals(
                     logger.exception("Vorschlag für Dokument %s konnte nicht übernommen werden", document_id)
                     errors += 1
             await ctx.report_progress(index * 100 // total, f"{index} von {total} Vorschlägen bearbeitet …")
-        return {"applied": applied, "conflicts": conflicts, "errors": errors}
+        return {"applied": applied, "conflicts": conflicts, "errors": errors, "undecided": undecided}
 
     task = await start_task(
         session_factory, APPLY_ALL_TASK_KIND, work, key="global",
@@ -247,7 +272,7 @@ async def discard_all_proposals(
     field = _validated_field(body.field if body is not None else None)
     discarded = 0
     for item in await list_visible_proposals(session, settings):
-        if not _matches(item, field):
+        if not (_matches(item, field) and _confirmed(item, body)):
             continue
         try:
             if await discard_proposal(session, item.document.id):
@@ -283,11 +308,30 @@ async def start_reanalysis_run(
     session_factory=Depends(get_session_factory),
 ):
     """Startet den Massenlauf. 409 mit dem aktiven Lauf, wenn schon einer laeuft."""
+    return await _started_run(session, start_run(
+        session_factory, settings,
+        document_ids=body.document_ids, outdated=body.outdated, with_ocr=body.with_ocr,
+    ))
+
+
+# Vor /runs/{run_id}/{action}, sonst faengt die Route den Pfad ab.
+@router.post("/reanalysis/runs/{run_id}/retry-failed", status_code=201, response_model=RunResponse)
+async def retry_failed_documents(
+    run_id: str,
+    session: AsyncSession = Depends(get_db, scope="function"),
+    settings: Settings = Depends(get_settings),
+    session_factory=Depends(get_session_factory),
+):
+    """Startet einen neuen Lauf mit den fehlgeschlagenen Dokumenten dieses Laufs."""
+    return await _started_run(session, retry_failed(session_factory, settings, run_id))
+
+
+async def _started_run(session: AsyncSession, starting: Awaitable[ReanalysisRun]):
+    """Antwort auf einen Laufstart (201) bzw. die passenden Fehler."""
     try:
-        run = await start_run(
-            session_factory, settings,
-            document_ids=body.document_ids, outdated=body.outdated, with_ocr=body.with_ocr,
-        )
+        run = await starting
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except RunConflictError as exc:

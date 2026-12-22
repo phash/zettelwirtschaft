@@ -81,7 +81,10 @@ test.describe('Warranty Tracker', () => {
 
   test('Filter "Alle" sends no status parameter', async ({ page }) => {
     await page.goto('/garantien');
-    await page.getByLabel('Status-Filter').selectOption('expired');
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).searchParams.get('status') === 'expired'),
+      page.getByLabel('Status-Filter').selectOption('expired'),
+    ]);
     const [req] = await Promise.all([
       page.waitForRequest((r) => new URL(r.url()).pathname === '/api/warranties'),
       page.getByLabel('Status-Filter').selectOption('all'),

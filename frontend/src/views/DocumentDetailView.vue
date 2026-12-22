@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import DocTypeBadge from '../components/common/DocTypeBadge.vue'
 import ConfirmDialog from '../components/common/ConfirmDialog.vue'
+import YesNoAnswer from '../components/review/YesNoAnswer.vue'
 import ProposalDiff from '../components/reanalysis/ProposalDiff.vue'
 import ReanalyzeDialog from '../components/reanalysis/ReanalyzeDialog.vue'
 import {
@@ -14,6 +15,8 @@ import { useBackgroundTask } from '../composables/useBackgroundTask'
 import { useProposalActions } from '../composables/useProposalActions'
 import { useNotificationStore } from '../stores/notifications'
 import { documentTypes, typeLabels } from '../constants/documentTypes'
+import { taxCategories } from '../constants/taxCategories'
+import { answerText, isYesNo, targetField } from '../utils/reviewAnswers'
 import { formatDate, formatBytes } from '../utils/formatters'
 import { apiErrorMessage } from '../utils/apiErrors'
 import { sourcePagesLabel } from '../utils/splitParts'
@@ -40,16 +43,6 @@ const { scopes: filingScopes, ensureLoaded: ensureScopesLoaded, reload: reloadSc
 
 // Editable fields
 const editForm = ref({})
-
-const taxCategories = [
-  { value: 'Werbungskosten', label: 'Werbungskosten' },
-  { value: 'Sonderausgaben', label: 'Sonderausgaben' },
-  { value: 'Aussergewoehnliche_Belastungen', label: 'Außergewöhnliche Belastungen' },
-  { value: 'Handwerkerleistungen', label: 'Handwerkerleistungen' },
-  { value: 'Haushaltsnahe_Dienstleistungen', label: 'Haushaltsnahe Dienstleistungen' },
-  { value: 'Vorsorgeaufwendungen', label: 'Vorsorgeaufwendungen' },
-  { value: 'Keine', label: 'Sonstige steuerrelevante Belege' },
-]
 
 // Felder, die leer sein duerfen: ein geleertes Eingabefeld liefert '' (Text,
 // Datum) bzw. '' statt Zahl (v-model.number) — das Backend erwartet null.
@@ -96,8 +89,14 @@ const isDirty = computed(() => {
   )
 })
 
+// Nur die jüngste Anfrage zählt: beim Wechsel A -> B (oder nach dem Verlassen
+// der Seite) darf eine verspätete Antwort weder anzeigen noch umleiten.
+let loadToken = 0
+onUnmounted(() => { loadToken += 1 })
+
 // silent: ohne Ladeanzeige (Seite bleibt stehen), z.B. nach Übernahme eines Vorschlags.
 async function loadDocument({ silent = false } = {}) {
+  const token = ++loadToken
   if (!silent) {
     loading.value = true
     imageFailed.value = false
@@ -106,7 +105,9 @@ async function loadDocument({ silent = false } = {}) {
     reanalysis.reset()
   }
   try {
-    doc.value = await getDocument(route.params.id)
+    const loaded = await getDocument(route.params.id)
+    if (token !== loadToken) return
+    doc.value = loaded
     resetForm()
     if (doc.value.has_proposal) {
       await loadProposal()
@@ -115,13 +116,15 @@ async function loadDocument({ silent = false } = {}) {
     }
     if (!silent) reanalysis.resume({ kind: 'reanalyze', key: String(doc.value.id) })
   } catch (e) {
+    if (token !== loadToken) return
+    if (silent && e.response?.status !== 404) return  // Seite samt Meldung stehen lassen
     doc.value = null
     notify.error(e.response?.status === 404
       ? 'Dokument nicht gefunden – es wurde möglicherweise gelöscht.'
       : 'Dokument konnte nicht geladen werden.')
     router.replace('/dokumente')
   } finally {
-    loading.value = false
+    if (token === loadToken) loading.value = false
   }
 }
 
@@ -137,18 +140,22 @@ const reanalysis = useBackgroundTask({
 })
 
 async function loadProposal() {
+  const id = doc.value.id
   try {
-    proposal.value = await getProposal(doc.value.id)
+    const loaded = await getProposal(id)
+    if (doc.value?.id === id) proposal.value = loaded
   } catch {
-    proposal.value = null  // Vorschlag inzwischen erledigt (404) — Dokument zeigt sich ohne Diff
+    if (doc.value?.id === id) proposal.value = null  // Vorschlag inzwischen erledigt (404) — Dokument zeigt sich ohne Diff
   }
 }
 
 // Modell und Vorschlags-Kennzeichen aus dem frischen Stand übernehmen, ohne
 // ungespeicherte Formular-Eingaben zu überschreiben.
 async function refreshAnalysisInfo() {
+  const id = doc.value?.id
   try {
-    const fresh = await getDocument(doc.value.id)
+    const fresh = await getDocument(id)
+    if (doc.value?.id !== id) return
     doc.value.analysis_model = fresh.analysis_model
     doc.value.has_proposal = fresh.has_proposal
   } catch {
@@ -192,9 +199,11 @@ async function refreshProposalState() {
 
 const proposalActions = useProposalActions({
   blocked: () => isDirty.value,
-  onSettled: async ({ kind, succeeded }) => {
-    if (succeeded && kind === 'apply') {
-      // Übernommene Felder ins Formular holen (es war beim Start nicht geändert).
+  onSettled: async ({ documentId, kind, succeeded }) => {
+    if (doc.value?.id !== documentId || String(route.params.id) !== String(documentId)) return
+    if (kind === 'apply' && !isDirty.value) {
+      // Übernommene Felder ins Formular holen — auch nach einem Fehler: bei einem
+      // Timeout kann der Server die Änderungen schon gespeichert haben.
       await loadDocument({ silent: true })
       return
     }
@@ -246,6 +255,8 @@ async function saveChanges() {
     doc.value = await updateDocument(doc.value.id, updates)
     resetForm()
     notify.success('Änderungen gespeichert.')
+    // Bearbeitete Felder sind jetzt geschützt: der offene Vorschlag schrumpft.
+    if (proposal.value) await refreshProposalState()
   } catch (e) {
     notify.error(apiErrorMessage(e, 'Speichern fehlgeschlagen.'))
   } finally {
@@ -418,27 +429,41 @@ function suggestionsOf(q) {
   return raw.map((s) => s.trim()).filter(Boolean)
 }
 
-async function submitAnswer(question) {
-  const answer = reviewAnswers.value[question.id]?.trim()
-  if (!answer) return
+const QUESTION_FIELD_LABELS = {
+  title: 'Titel', document_type: 'Dokumenttyp', document_date: 'Datum', amount: 'Betrag', issuer: 'Aussteller',
+  recipient: 'Empfänger', reference_number: 'Referenznummer', filing_scope: 'Ablagebereich',
+}
+const answering = ref(false)
+
+// payload: Ja/Nein-Antwort aus YesNoAnswer, sonst der eingegebene Text
+async function submitAnswer(question, payload = null) {
+  if (answering.value) return
+  if (!payload) {
+    const typed = reviewAnswers.value[question.id]?.trim()
+    if (!typed) return
+    payload = { answer: typed }
+  }
+  answering.value = true
   try {
-    await answerReviewQuestion(question.id, answer)
+    await answerReviewQuestion(question.id, payload)
   } catch (e) {
     notify.error(apiErrorMessage(e, 'Antwort konnte nicht gespeichert werden.'))
     return
+  } finally {
+    answering.value = false
   }
   question.is_answered = true
-  question.answer = answer
+  question.answer = answerText(payload)
   delete reviewAnswers.value[question.id]
   notify.success('Antwort gespeichert.')
-  await syncAfterAnswer(question, answer)
+  await syncAfterAnswer(question)
 }
 
 // Der Server uebernimmt die Antwort ins betroffene Feld. Nur DIESES Feld (und
 // die Rueckfragen) aus dem frischen Stand uebernehmen — andere, noch nicht
 // gespeicherte Formular-Aenderungen bleiben erhalten.
-async function syncAfterAnswer(question, answer) {
-  if (question.field_affected === 'filing_scope' && answer.startsWith('NEU:')) {
+async function syncAfterAnswer(question) {
+  if (targetField(question) === 'filing_scope') {
     // review.py legt den Ablagebereich ggf. neu an -> Auswahlliste auffrischen.
     await reloadScopes().catch(() => {})
   }
@@ -450,11 +475,12 @@ async function syncAfterAnswer(question, answer) {
   }
   doc.value.review_questions = fresh.review_questions
   doc.value.review_status = fresh.review_status
-  const field = QUESTION_FIELD_MAP[question.field_affected] || question.field_affected
+  const field = QUESTION_FIELD_MAP[targetField(question)] || targetField(question)
   if (field && field in fresh) {
     doc.value[field] = fresh[field]
     if (field in editForm.value) editForm.value[field] = fresh[field] ?? null
   }
+  if (proposal.value) await refreshProposalState()
 }
 
 // --- Ungespeicherte Aenderungen ---
@@ -772,8 +798,17 @@ onMounted(async () => {
               <div v-if="q.is_answered" class="mt-1 rounded bg-green-50 p-2 text-sm text-green-700">
                 {{ q.answer }}
               </div>
+              <YesNoAnswer
+                v-if="!q.is_answered && isYesNo(q)"
+                class="mt-2"
+                :question="q"
+                :field-label="QUESTION_FIELD_LABELS[targetField(q)]"
+                :labelledby="`question-${q.id}`"
+                :busy="answering"
+                @submit="submitAnswer(q, $event)"
+              />
               <div
-                v-if="!q.is_answered && suggestionsOf(q).length"
+                v-if="!q.is_answered && !isYesNo(q) && suggestionsOf(q).length"
                 class="mt-2 flex flex-wrap gap-2"
                 data-testid="question-suggestions"
               >
@@ -791,7 +826,7 @@ onMounted(async () => {
                   <template v-else>{{ suggestion }}</template>
                 </button>
               </div>
-              <div v-if="!q.is_answered" class="mt-2 flex gap-2">
+              <div v-if="!q.is_answered && !isYesNo(q)" class="mt-2 flex gap-2">
                 <input
                   v-model="reviewAnswers[q.id]"
                   class="input flex-1"

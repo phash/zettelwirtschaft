@@ -8,7 +8,7 @@ auch ueber Sommer-/Winterzeit-Wechsel hinweg. Verglichen wird in UTC.
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 
 from croniter import CroniterError, croniter
 from sqlalchemy import select
@@ -69,6 +69,10 @@ class _ScheduleSnapshot:
 # Konten, deren letzter Lauf am EMAIL_MAX_PER_RUN-Limit endete — werden beim
 # naechsten Tick unabhaengig vom Zeitplan weiter abgearbeitet.
 _backlog: set[int] = set()
+# Nach einem Fehler ruht der Rueckstand (falsches Passwort -> sonst ein
+# Login-Versuch pro Tick, der Anbieter koennte das Konto sperren).
+_BACKLOG_RETRY_AFTER = timedelta(minutes=30)
+_backlog_paused_until: dict[int, datetime] = {}
 
 
 async def _load_active_accounts(session_factory: async_sessionmaker[AsyncSession]) -> list[_ScheduleSnapshot]:
@@ -113,7 +117,8 @@ async def run_scheduler_tick(
     for snapshot in await _load_active_accounts(session_factory):
         try:
             try:
-                due = snapshot.id in _backlog or should_fetch_now(snapshot, now, tz)
+                paused = now < _backlog_paused_until.get(snapshot.id, now)
+                due = (snapshot.id in _backlog and not paused) or should_fetch_now(snapshot, now, tz)
             except (CroniterError, ValueError, KeyError):
                 logger.warning("Ungueltiger CRON-Ausdruck fuer %s: %r", snapshot.name, snapshot.cron_expression)
                 await _set_last_error(session_factory, snapshot.id, INVALID_CRON_MESSAGE)
@@ -129,6 +134,10 @@ async def run_scheduler_tick(
                 logger.info("Automatischer E-Mail-Abruf fuer: %s", snapshot.name)
                 stats = await fetch_emails_for_account(snapshot.id, session_factory, settings)
             logger.info("Abruf %s: %s", snapshot.name, stats)
+            if stats.get("error"):
+                _backlog_paused_until[snapshot.id] = now + _BACKLOG_RETRY_AFTER
+                continue  # Rueckstand (falls vorhanden) bleibt vorgemerkt
+            _backlog_paused_until.pop(snapshot.id, None)
             if stats.get("remaining") and snapshot.schedule_type != ScheduleType.MANUAL:
                 _backlog.add(snapshot.id)
             else:

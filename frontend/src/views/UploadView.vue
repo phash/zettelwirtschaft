@@ -80,6 +80,8 @@ async function pollJobs() {
         job.documentId = status.document_id || null
         job.splitBatchId = status.split_batch_id || null
         job.splitProgress = status.split_progress || null
+        job.errorCode = status.error_code || null
+        job.errorMessage = status.error_message || null
       } catch (err) {
         if (err?.response?.status === 404) {
           job.status = 'NOT_FOUND'
@@ -154,7 +156,12 @@ onUnmounted(stopPolling)
       @dragover.prevent="isDragging = true"
       @dragleave="isDragging = false"
       @drop.prevent="handleDrop"
+      role="button"
+      tabindex="0"
+      aria-label="Dateien zum Hochladen auswählen"
       @click="fileInput?.click()"
+      @keydown.enter.self.prevent="fileInput?.click()"
+      @keydown.space.self.prevent="fileInput?.click()"
     >
       <svg class="mx-auto h-16 w-16 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1" aria-hidden="true">
         <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -233,13 +240,16 @@ onUnmounted(stopPolling)
               {{ job.status === 'AWAITING_SPLIT' ? 'Aufteilen' : 'Anzeigen' }}
             </router-link>
             <router-link
-              v-if="job.documentId && ['COMPLETED', 'NEEDS_REVIEW'].includes(job.status)"
+              v-if="job.documentId && (['COMPLETED', 'NEEDS_REVIEW'].includes(job.status) || job.errorCode === 'DUPLICATE')"
               :to="`/dokumente/${job.documentId}`"
               class="text-sm text-primary-600 hover:text-primary-700"
             >
               {{ job.status === 'NEEDS_REVIEW' ? 'Prüfen' : 'Anzeigen' }}
             </router-link>
           </div>
+          <p v-if="job.status === 'FAILED' && job.errorMessage" class="w-full text-xs text-gray-600" data-testid="upload-job-error">
+            {{ job.errorMessage }}
+          </p>
         </div>
       </div>
     </div>

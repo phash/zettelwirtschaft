@@ -24,10 +24,10 @@ _MONTHS = {
     "dezember": 12, "dez": 12,
 }
 
-_NUMERIC_FORMATS = ("%d.%m.%Y", "%d/%m/%Y", "%d.%m.%y", "%d/%m/%y")
+_NUMERIC_FORMATS = ("%d.%m.%Y", "%d/%m/%Y", "%d.%m.%y", "%d/%m/%y", "%Y/%m/%d", "%Y.%m.%d")
 
 # "2. Juni 2025", "02. Jun. 2025", "2 Juni 2025"
-_MONTH_NAME_RE = re.compile(r"^(\d{1,2})\.?\s+([a-zäöü]+)\.?\s+(\d{4})$", re.IGNORECASE)
+_MONTH_NAME_RE = re.compile(r"^(\d{1,2})(?:\.\s*|\s+)([a-zäöü]+)\.?\s+(\d{4})$", re.IGNORECASE)
 
 
 def parse_date_lenient(value: str | date | None) -> date | None:

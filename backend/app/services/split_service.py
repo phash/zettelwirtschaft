@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -44,6 +44,7 @@ from app.models.processing_job import (
     SplitMode,
     SplitRole,
 )
+from app.models.review_question import ReviewQuestion
 from app.models.split_batch import (
     ACTIVE_BATCH_STATUSES,
     DUPLICATE_BATCH_STATUSES,
@@ -53,6 +54,7 @@ from app.models.split_batch import (
 )
 from app.services import pdf_split_service
 from app.services.archive_service import SplitProvenance, file_sha256, find_active_duplicate
+from app.services.document_lookup import not_deleted
 from app.services.pdf_split_service import PdfSplitError
 from app.services.settings_service import get_db_setting, set_db_setting
 from app.services.upload_service import remove_job_file
@@ -859,6 +861,28 @@ async def _split_audit_status(session: AsyncSession, document_id: str, batch_id:
     return None
 
 
+async def _has_accepted_work(session: AsyncSession, document_ids: list[str]) -> bool:
+    """Beantwortete Rueckfragen oder uebernommene Aenderungen einer Neu-Analyse."""
+    answered = await session.scalar(select(exists().where(
+        ReviewQuestion.document_id.in_(document_ids), ReviewQuestion.is_answered.is_(True),
+    )))
+    if answered:
+        return True
+    details = (await session.execute(select(AuditLog.details).where(
+        AuditLog.document_id.in_(document_ids), AuditLog.action == AuditAction.REANALYZED,
+    ))).scalars()
+    return any(_load_json(d, {}).get("applied") for d in details)
+
+
+async def _part_was_split_again(session: AsyncSession, batch_id: str) -> bool:
+    """Ist ein Teil (auch ein dadurch geloeschter) Original eines weiteren Stapels?"""
+    return bool(await session.scalar(select(exists().where(
+        SplitBatch.source_document_id.in_(select(Document.id).where(Document.split_batch_id == batch_id)),
+        SplitBatch.id != batch_id,
+        SplitBatch.status.in_((*ACTIVE_BATCH_STATUSES, *_UNDO_STATUSES)),
+    ))))
+
+
 async def undo_blocker(session: AsyncSession, batch: SplitBatch) -> str | None:
     """Warum "Aufteilung rückgängig" nicht moeglich ist (deutscher Text) — None,
     wenn es geht.
@@ -874,6 +898,8 @@ async def undo_blocker(session: AsyncSession, batch: SplitBatch) -> str | None:
     # PENDING/PROCESSING sein — undo loeschte sonst den laufenden Teil-Job.
     if any(job.status not in _PART_TERMINAL for job in await part_jobs(session, batch.id)):
         return "Ein Teil wird gerade verarbeitet – bitte warten, bis er fertig ist."
+    if await _part_was_split_again(session, batch.id):
+        return "Ein Teil wurde selbst weiter aufgeteilt – bitte zuerst diese Aufteilung rückgängig machen."
     parts = await active_part_documents(session, batch.id)
     if parts:
         edited = (await session.execute(
@@ -882,6 +908,7 @@ async def undo_blocker(session: AsyncSession, batch: SplitBatch) -> str | None:
                 AuditLog.action.in_(_USER_EDIT_ACTIONS),
             )
         )).scalar_one()
+        edited = edited or await _has_accepted_work(session, [d.id for d in parts])
         if edited:
             return (
                 "Ein Teil wurde inzwischen bearbeitet – die Aufteilung kann nicht mehr "
@@ -1349,6 +1376,16 @@ async def find_split_duplicate(
         SplitBatch.file_hash == file_hash,
         SplitBatch.status.in_(DUPLICATE_BATCH_STATUSES),
     )
+    # Fertig aufgeteilt zaehlt nur, solange noch ein Teil existiert: wer alle
+    # Teile geloescht hat, darf den Stapel erneut einlesen (wie bei Dokumenten).
+    query = query.where(or_(
+        SplitBatch.status.not_in((SplitBatchStatus.DONE, SplitBatchStatus.DONE_WITH_ERRORS)),
+        exists().where(Document.split_batch_id == SplitBatch.id).where(not_deleted()),
+        exists().where(ProcessingJob.split_batch_id == SplitBatch.id)
+        .where(ProcessingJob.split_role == SplitRole.PART)
+        .where(ProcessingJob.status == JobStatus.FAILED)
+        .where(func.coalesce(ProcessingJob.error_code, "") != JOB_ERROR_DUPLICATE),
+    ))
     if exclude_batch_id:
         query = query.where(SplitBatch.id != exclude_batch_id)
     return (await session.execute(query.limit(1))).scalars().first()

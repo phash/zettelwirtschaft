@@ -4,7 +4,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,7 +27,7 @@ from app.services.reanalysis_service import (
 )
 from app.services import vectorize_service
 from app.services.document_lookup import load_active_document
-from app.services.review_answers import AnswerError, apply_answer
+from app.services.review_answers import AnswerError, answer_review_question
 from app.services.search_service import FTS_DOCUMENT_FIELDS, reindex_document_fts
 from app.services.task_service import TaskContext, start_task
 
@@ -101,6 +101,8 @@ async def review_document_detail(
             "explanation": q.explanation,
             "field_affected": q.field_affected,
             "suggested_answers": q.suggested_answers,
+            "answer_mode": q.answer_mode,
+            "target_field": q.target_field,
             "answer": q.answer,
             "is_answered": q.is_answered,
             "priority": q.priority,
@@ -115,6 +117,7 @@ async def review_document_detail(
         "title": doc.title,
         "document_type": enum_value(doc.document_type),
         "file_type": doc.file_type,
+        "original_filename": doc.original_filename,
         "ai_confidence": doc.ai_confidence,
         "summary": doc.summary,
         "ocr_text": doc.ocr_text[:2000] if doc.ocr_text else "",
@@ -128,19 +131,25 @@ async def review_document_detail(
             "amount": float(doc.amount) if doc.amount is not None else None,
             "currency": doc.currency,
             "issuer": doc.issuer,
+            "recipient": doc.recipient,
+            "reference_number": doc.reference_number,
+            "tax_relevant": doc.tax_relevant,
             "filing_scope": doc.filing_scope.name if doc.filing_scope else None,
         },
     }
 
 
 class AnswerRequest(BaseModel):
-    answer: str
+    answer: str = ""
+    # Ja/Nein-Fragen: True = Ja, False = Nein (``answer`` nennt dann, was richtig ist)
+    confirmed: bool | None = None
 
 
 @router.post("/review/questions/{question_id}/answer")
 async def answer_question(
     question_id: str,
     body: AnswerRequest,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db, scope="function"),
     settings: Settings = Depends(get_settings),
     session_factory=Depends(get_session_factory),
@@ -153,7 +162,7 @@ async def answer_question(
     spätere Re-Analyse lässt sie dadurch unangetastet.
     """
     answer = body.answer.strip()
-    if not answer:
+    if not answer and body.confirmed is None:
         raise HTTPException(400, "Antwort darf nicht leer sein")
 
     result = await session.execute(
@@ -165,13 +174,11 @@ async def answer_question(
     doc = await _get_document_or_404(session, question.document_id)
 
     try:
-        outcome = await apply_answer(
-            session, doc, question.field_affected, answer, question.suggested_answers
-        )
+        outcome, stored_answer = await answer_review_question(session, doc, question, answer, body.confirmed)
     except AnswerError as exc:
         raise HTTPException(422, str(exc))
 
-    question.answer = answer
+    question.answer = stored_answer
     question.is_answered = True
     question.answered_at = datetime.now(timezone.utc)
 
@@ -202,13 +209,18 @@ async def answer_question(
     # Vektoren nachziehen (post-commit, best effort — die Helfer loggen selbst)
     # Ein reiner Ablagebereichs-Wechsel braucht kein Re-Embedding (nur Chroma-Metadaten).
     if vectorize_service.METADATA_CHUNK_FIELDS & changes.keys():
-        await vectorize_service.revectorize_document_safe(doc.id, settings, session_factory)
+        # Nach der Antwort: Embeddings koennen laenger dauern als das Client-Timeout.
+        background_tasks.add_task(
+            vectorize_service.revectorize_document_safe, doc.id, settings, session_factory,
+        )
     elif outcome.new_scope is not None:
         await vectorize_service.update_scope_metadata([doc.id], outcome.new_scope.id, settings)
 
     return {
         "ok": True,
         "all_answered": all_answered,
+        # False: Freitext-Frage ohne Zielfeld — die Antwort aendert keine Daten.
+        "field_updated": question.target_field is not None or stored_answer == "Ja",
     }
 
 

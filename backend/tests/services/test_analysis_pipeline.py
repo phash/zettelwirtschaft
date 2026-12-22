@@ -55,12 +55,14 @@ class TestAnalysisSchema:
 class TestSanitizers:
     def test_negative_amount_dropped_with_question(self):
         amount, question = _sanitize_amount(-5)
-        assert amount is None and "prüfen" in question
+        assert amount is None
+        assert question["field_affected"] == "amount" and "Negativer Betrag" in question["question"]
 
     def test_amount_above_ceiling_kept_with_question(self):
         amount, question = _sanitize_amount(60000)
         assert amount == 60000.0
-        assert "Auffällig hoher Betrag: 60.000,00" in question
+        assert "Auffällig hoher Betrag: 60.000,00" in question["question"]
+        assert question["field_affected"] == "amount"
 
     @pytest.mark.parametrize("raw,expected", [
         ("119,00", 119.0), ("1.190,00 €", 1190.0), ("1,190.50", 1190.5),
@@ -186,7 +188,7 @@ class TestPipelineDegradation:
         analysis, chat = await _run(test_settings, tmp_path, answers)
         assert analysis.needs_review is True
         assert analysis.amount == 99999.0
-        assert any("Auffällig hoher Betrag" in q for q in analysis.review_questions)
+        assert any("Auffällig hoher Betrag" in q["question"] for q in analysis.review_questions)
         assert analysis.tags == ["a", "b"]
         assert analysis.tax_relevant is False and analysis.tax_year == 2024
         assert analysis.tax_category == "Keine"
@@ -279,3 +281,27 @@ class TestSettingsValidation:
         from app.config import Settings
         with pytest.raises(ValueError):
             Settings(LLM_VERIFIER_THRESHOLD=1.5)
+
+
+class TestReviewQuestionsForMissingValues:
+    """#22: fehlende Betraege/Daten werden erfragt statt still uebergangen."""
+
+    @pytest.mark.parametrize("amount", [None, 0, "0,00"])
+    def test_invoice_without_amount_asks(self, amount):
+        result = _build_result({"document_type": "RECHNUNG", "amount": amount, "confidence": 0.95}, 0.7)
+        assert result.needs_review
+        assert [q["field_affected"] for q in result.review_questions] == ["amount"]
+
+    def test_letter_without_amount_is_fine(self):
+        result = _build_result({"document_type": "AMTLICHES_SCHREIBEN", "confidence": 0.95}, 0.7)
+        assert not result.needs_review and result.review_questions == []
+
+    @pytest.mark.parametrize("raw", ["06/2025", "Juni 2025", "2025-06"])
+    def test_incomplete_date_asks(self, raw):
+        result = _build_result({"document_type": "SONSTIGES", "document_date": raw, "confidence": 0.95}, 0.7)
+        assert result.document_date is None and result.needs_review
+        assert result.review_questions[0]["field_affected"] == "document_date"
+
+    @pytest.mark.parametrize("raw", ["2.Juni 2025", "2025/06/02"])
+    def test_more_date_formats(self, raw):
+        assert _build_result({"document_date": raw}, 0.7).document_date == "2025-06-02"

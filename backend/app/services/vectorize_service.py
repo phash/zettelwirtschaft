@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -386,6 +387,11 @@ async def vectorize_document(doc: Document, settings: Settings, session_factory=
     return len(text_chunks)
 
 
+# Nacheinander je Dokument: sonst schriebe ein aelterer, langsamer Lauf seinen
+# Stand ueber den neueren.
+_revectorize_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
 async def revectorize_document_safe(doc_id: str, settings: Settings, session_factory) -> int | None:
     """Nach einer Bearbeitung (PATCH, Tags, Review-Antwort) neu vektorisieren.
 
@@ -395,14 +401,23 @@ async def revectorize_document_safe(doc_id: str, settings: Settings, session_fac
     Returns:
         Anzahl Chunks, oder None bei Fehler / unbekanntem / geloeschtem Dokument.
     """
+    lock = _revectorize_locks.setdefault(str(doc_id), asyncio.Lock())
     try:
-        async with session_factory() as session:
-            doc = (await session.execute(select(Document).where(Document.id == doc_id))).scalar_one_or_none()
-            if doc is None or doc.status == DocumentStatus.DELETED:
-                return None
-        # Session ist zu, bevor Embedding/Chroma laufen (keine offene
-        # Transaktion). Spalten und Tags (lazy="selectin") sind geladen.
-        return await vectorize_document(doc, settings, session_factory)
+        async with lock:
+            async with session_factory() as session:
+                doc = (await session.execute(select(Document).where(Document.id == doc_id))).scalar_one_or_none()
+                if doc is None or doc.status == DocumentStatus.DELETED:
+                    return None
+            # Session ist zu, bevor Embedding/Chroma laufen (keine offene
+            # Transaktion). Spalten und Tags (lazy="selectin") sind geladen.
+            chunks = await vectorize_document(doc, settings, session_factory)
+            # Ein Bereichswechsel waehrend des Embeddings setzt nur Metadaten — die
+            # gerade geschriebenen tragen noch den alten Bereich.
+            async with session_factory() as session:
+                scope_id = await session.scalar(select(Document.filing_scope_id).where(Document.id == doc_id))
+            if scope_id != doc.filing_scope_id:
+                await update_scope_metadata([doc_id], scope_id, settings)
+            return chunks
     except VectorizeError as e:
         logger.warning("Re-Vektorisierung fuer %s fehlgeschlagen: %s", doc_id, e)
     except Exception:
@@ -557,12 +572,44 @@ def get_collection_count(settings: Settings) -> int | None:
         return None
 
 
+def _indexed_doc_ids(settings: Settings) -> set[str] | None:
+    """IDs aller Dokumente mit Vektoren, ``None`` bei Fehler (synchron, fuer to_thread).
+
+    Der erste Chunk genuegt: jedes vektorisierte Dokument hat ``chunk_index`` 0.
+    """
+    try:
+        found = _with_collection(settings, lambda c: c.get(where={"chunk_index": 0}, include=["metadatas"]))
+    except Exception:
+        logger.warning("ChromaDB-Bestand nicht lesbar", exc_info=True)
+        return None
+    return {str((m or {}).get("doc_id")) for m in found.get("metadatas") or []}
+
+
+async def _active_document_ids(session_factory) -> list[str]:
+    async with session_factory() as session:
+        return list((await session.execute(
+            select(Document.id).where(Document.status != DocumentStatus.DELETED).order_by(Document.created_at)
+        )).scalars())
+
+
+async def missing_document_ids(session_factory, settings: Settings) -> list[str]:
+    """Aktive Dokumente ohne Vektoren (abgebrochener Aufbau, Embedding-Ausfall)."""
+    indexed = await asyncio.to_thread(_indexed_doc_ids, settings)
+    if indexed is None:
+        return []
+    return [doc_id for doc_id in await _active_document_ids(session_factory) if doc_id not in indexed]
+
+
 async def vectorize_all_documents(
     session_factory,
     settings: Settings,
     on_progress: Callable[[dict], Awaitable[None]] | None = None,
+    document_ids: list[str] | None = None,
 ) -> dict:
-    """Vektorisiert alle nicht geloeschten Dokumente nacheinander.
+    """Vektorisiert alle nicht geloeschten Dokumente (bzw. ``document_ids``) nacheinander.
+
+    Jedes Dokument wird erst unmittelbar vorher geladen: Bearbeitungen und
+    Loeschungen waehrend eines langen Laufs werden sonst mit altem Stand ueberschrieben.
 
     ``on_progress`` (async) bekommt nach jedem Dokument den Zwischenstand.
 
@@ -570,20 +617,21 @@ async def vectorize_all_documents(
         {"total", "processed", "chunks", "failed"} — ``failed`` zaehlt
         Dokumente, deren Vektorisierung fehlgeschlagen ist.
     """
-    async with session_factory() as session:
-        docs = (await session.execute(
-            select(Document).where(Document.status != DocumentStatus.DELETED)
-        )).scalars().all()
+    if document_ids is None:
+        document_ids = await _active_document_ids(session_factory)
 
-    status = {"total": len(docs), "processed": 0, "chunks": 0, "failed": 0}
+    status = {"total": len(document_ids), "processed": 0, "chunks": 0, "failed": 0}
     if on_progress:
         await on_progress(dict(status))
-    for doc in docs:
+    for doc_id in document_ids:
         try:
-            status["chunks"] += await vectorize_document(doc, settings, session_factory)
+            async with session_factory() as session:
+                doc = await session.get(Document, doc_id)
+            if doc is not None and doc.status != DocumentStatus.DELETED:
+                status["chunks"] += await vectorize_document(doc, settings, session_factory)
         except Exception as e:
             status["failed"] += 1
-            logger.warning("Vektorisierung fehlgeschlagen fuer Dokument %s: %s", doc.id, e)
+            logger.warning("Vektorisierung fehlgeschlagen fuer Dokument %s: %s", doc_id, e)
         status["processed"] += 1
         if on_progress:
             await on_progress(dict(status))
@@ -602,7 +650,9 @@ NOTHING_EMBEDDED_MESSAGE = (
 )
 
 
-async def rebuild_vectors_work(ctx: TaskContext, settings: Settings) -> dict:
+async def rebuild_vectors_work(
+    ctx: TaskContext, settings: Settings, document_ids: list[str] | None = None,
+) -> dict:
     """``work``-Funktion des Vorgangs ``rebuild_vectors``.
 
     Ergebnis wie :func:`vectorize_all_documents`. Wurde bei vorhandenen
@@ -616,7 +666,9 @@ async def rebuild_vectors_work(ctx: TaskContext, settings: Settings) -> dict:
             f"{processed} von {total} Dokumenten verarbeitet",
         )
 
-    result = await vectorize_all_documents(ctx.session_factory, settings, on_progress=progress)
+    result = await vectorize_all_documents(
+        ctx.session_factory, settings, on_progress=progress, document_ids=document_ids,
+    )
     logger.info(
         "Vektor-Rebuild abgeschlossen: %d Dokumente, %d Chunks, %d fehlgeschlagen",
         result["total"], result["chunks"], result["failed"],
@@ -626,10 +678,10 @@ async def rebuild_vectors_work(ctx: TaskContext, settings: Settings) -> dict:
     return result
 
 
-async def start_vector_rebuild(session_factory, settings: Settings):
-    """Startet den Vektor-Rebuild. Raises TaskConflictError, wenn schon einer laeuft."""
+async def start_vector_rebuild(session_factory, settings: Settings, document_ids: list[str] | None = None):
+    """Startet den Vektor-Rebuild (``document_ids``: nur diese Dokumente). Raises TaskConflictError, wenn schon einer laeuft."""
     async def work(ctx: TaskContext) -> dict:
-        return await rebuild_vectors_work(ctx, settings)
+        return await rebuild_vectors_work(ctx, settings, document_ids)
 
     return await start_task(
         session_factory, REBUILD_TASK_KIND, work,
@@ -673,7 +725,12 @@ async def run_initial_vectorize(
     count_attempts: int = 3,
     model_poll: float = MODEL_WAIT_POLL_SECONDS,
 ):
-    """Startup-Hintergrundtask: Index aufbauen, wenn die Collection leer ist.
+    """Startup-Hintergrundtask: Index aufbauen, wenn die Collection leer ist,
+    bzw. fehlende Dokumente nachholen.
+
+    - Enthaelt die Collection schon Eintraege, werden nur aktive Dokumente ohne
+      Vektoren nachgeholt (Aufbau durch Herunterfahren abgebrochen, Embedding
+      beim Archivieren ausgefallen).
 
     - Wartet ``delay`` Sekunden (ChromaDB-Container startet ggf. parallel) und
       fragt den Count bis zu ``count_attempts``-mal ab (to_thread, nicht im
@@ -704,12 +761,18 @@ async def run_initial_vectorize(
     if count is None:
         logger.warning("ChromaDB nicht erreichbar — initiale Vektorisierung uebersprungen")
         return None
-    if count > 0:
+    if count > 0 and not await missing_document_ids(session_factory, settings):
         logger.info("ChromaDB enthaelt %d Eintraege, ueberspringe initiale Vektorisierung", count)
         return None
     await wait_for_embedding_model(settings, poll=model_poll)
+    # Nach dem Warten neu bestimmen: inzwischen archivierte Dokumente sind schon drin.
+    missing = await missing_document_ids(session_factory, settings) if count > 0 else None
+    if missing is not None:
+        if not missing:
+            return None
+        logger.info("%d Dokument(e) ohne Vektoren werden nachgeholt", len(missing))
     try:
-        task = await start_vector_rebuild(session_factory, settings)
+        task = await start_vector_rebuild(session_factory, settings, missing)
     except TaskConflictError:
         logger.info("Vektor-Rebuild laeuft bereits — initiale Vektorisierung uebersprungen")
         return None

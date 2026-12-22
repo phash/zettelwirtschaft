@@ -44,6 +44,19 @@ test.describe('Tax Package', () => {
     }
   });
 
+  test('Income is listed but marked as not part of the total', async ({ page }) => {
+    await page.route('**/api/tax/summary/*', (route) => route.fulfill({ json: {
+      ...MOCK_TAX_SUMMARY,
+      categories: [...MOCK_TAX_SUMMARY.categories,
+        { category: 'Einkuenfte', label: 'Einkünfte (Lohn, Rente)', document_count: 1, total_amount: 4200, in_total: false }],
+    } }));
+    await page.goto('/steuer');
+    await expect(statCard(page, 'Gesamtbetrag (ohne Einnahmen)')).toContainText('4.580,50');
+    const card = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Einkünfte (Lohn, Rente)' }) });
+    await expect(card).toContainText('Einnahmen, nicht im Gesamtbetrag');
+    await expect(card).toContainText('4.200,00');
+  });
+
   test('Switch year loads summary and validation for that year', async ({ page }) => {
     await page.goto('/steuer');
     await expect(statCard(page, 'Belege')).toBeVisible();
@@ -62,11 +75,14 @@ test.describe('Tax Package', () => {
     const scopeSelect = page.getByLabel('Ablagebereich');
     await expect(scopeSelect.locator('option', { hasText: 'Alle Bereiche' })).toHaveCount(1);
 
-    const req = await Promise.all([
-      page.waitForRequest((r) => new URL(r.url()).pathname === '/api/tax/summary/2026'),
+    // Auch während des ersten Ladens gewählt: der gefilterte Request muss kommen.
+    await Promise.all([
+      page.waitForRequest((r) => {
+        const url = new URL(r.url());
+        return url.pathname === '/api/tax/summary/2026' && url.searchParams.get('filing_scope_id') === 'scope-praxis';
+      }),
       scopeSelect.selectOption({ label: 'Praxis' }),
-    ]).then(([r]) => r);
-    expect(new URL(req.url()).searchParams.get('filing_scope_id')).toBe('scope-praxis');
+    ]);
   });
 
   test('Export triggers a download of the ZIP', async ({ page }) => {

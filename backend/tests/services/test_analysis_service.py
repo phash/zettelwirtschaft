@@ -453,3 +453,9 @@ class TestVerifierPass:
         assert "(nicht erkannt)" in captured["prompt"]
         # Kein literales "None None" mehr
         assert "None None" not in captured["prompt"]
+
+
+def test_truncate_keeps_total_from_the_middle():
+    """#22: Rechnung mit AGB dahinter — die Summe steht in der Mitte."""
+    text = "Position eins\n" * 180 + "Rechnungsbetrag 1.190,00 EUR\n" + "Es gelten unsere AGB\n" * 200
+    assert "Rechnungsbetrag 1.190,00 EUR" in _truncate_text(text)

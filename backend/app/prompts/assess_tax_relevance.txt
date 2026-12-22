@@ -6,15 +6,26 @@ Antworte ausschliesslich mit einem JSON-Objekt:
 
 {
   "tax_relevant": true/false,
-  "tax_category": "Werbungskosten | Sonderausgaben | Aussergewoehnliche_Belastungen | Handwerkerleistungen | Haushaltsnahe_Dienstleistungen | Vorsorgeaufwendungen | Keine",
+  "tax_category": "Werbungskosten | Sonderausgaben | Aussergewoehnliche_Belastungen | Handwerkerleistungen | Haushaltsnahe_Dienstleistungen | Vorsorgeaufwendungen | Kinderbetreuung | Spenden | Energetische_Sanierung | Vermietung | Betriebsausgaben | Einkuenfte | Kapitalertraege | Keine",
   "tax_year": JJJJ (Steuerjahr als Zahl, in der Regel das Jahr des Dokumentdatums, oder null)
 }
 
 Hinweise:
-- Handwerker-Rechnungen -> Handwerkerleistungen
-- Arzt-Rechnungen, Medikamente -> Aussergewoehnliche_Belastungen
-- Versicherungen -> Vorsorgeaufwendungen oder Sonderausgaben
-- Lohnabrechnungen -> immer steuerrelevant (Werbungskosten)
+- Steuerkategorien (tax_category):
+  - Einkuenfte: Lohnabrechnung, Lohnsteuerbescheinigung, Rentenbescheid, Elterngeld, Arbeitslosengeld, Krankengeld (immer steuerrelevant, nie Werbungskosten)
+  - Kapitalertraege: Steuerbescheinigung einer Bank, Zins- und Dividendenabrechnung
+  - Werbungskosten: beruflich veranlasste Kosten von Arbeitnehmern (Arbeitsmittel, Fachliteratur, Fortbildung, Fahrtkosten)
+  - Betriebsausgaben: Kosten einer eigenen selbstaendigen Taetigkeit oder Praxis
+  - Vermietung: Kosten einer selbst vermieteten Immobilie
+  - Vorsorgeaufwendungen: Kranken-, Pflege-, Renten-, Haftpflicht-, Unfall-, Lebensversicherung
+  - Aussergewoehnliche_Belastungen: Arzt, Zahnarzt, Medikamente, Brille, Pflege, Bestattung
+  - Handwerkerleistungen: Reparatur, Wartung, Renovierung im eigenen Haushalt, Schornsteinfeger
+  - Haushaltsnahe_Dienstleistungen: Reinigung, Gartenpflege, Winterdienst, Nebenkostenabrechnung
+  - Energetische_Sanierung: Daemmung, neue Fenster, Heizungstausch am selbst bewohnten Haus
+  - Kinderbetreuung: Kita, Tagesmutter, Hort
+  - Spenden: Zuwendungsbestaetigung, Spendenquittung, Mitgliedsbeitrag einer gemeinnuetzigen Organisation oder Partei
+  - Sonderausgaben: Kirchensteuer, Schulgeld, Unterhalt, eigene Erstausbildung
+  - Keine: steuerlich wichtig, aber in keiner anderen Kategorie (z.B. Steuerbescheid)
 - Kontoauszuege -> in der Regel nicht steuerrelevant
 
 {document_ocr_block}

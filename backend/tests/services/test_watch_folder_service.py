@@ -2,12 +2,15 @@ import asyncio
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from watchdog.events import FileCreatedEvent, FileMovedEvent
 
 from app.config import Settings
+from app.models.notification import Notification
 from app.models.processing_job import JobSource, ProcessingJob
 from app.services import watch_folder_service as wf
 from app.services.watch_folder_service import (
@@ -36,6 +39,10 @@ def custom_dir(tmp_path: Path) -> Path:
 async def _job_count(session_factory) -> int:
     async with session_factory() as session:
         return (await session.execute(select(func.count(ProcessingJob.id)))).scalar()
+
+
+async def _called(mock) -> bool:
+    return mock.await_count > 0
 
 
 async def _wait_for(condition, timeout: float = 5.0) -> None:
@@ -156,6 +163,25 @@ class TestWatchHandler:
             return (custom_dir / REJECTED_DIRNAME / "fake.pdf").exists()
         await _wait_for(rejected)
         assert not Path(test_settings.WATCH_DIR, REJECTED_DIRNAME).exists()
+
+        async def notified():
+            async with test_session_factory() as session:
+                titles = (await session.execute(select(Notification.title))).scalars().all()
+            return titles == ["Datei abgelehnt: fake.pdf"]
+        await _wait_for(notified)
+
+    async def test_database_error_leaves_file_in_place(
+        self, test_settings: Settings, test_session_factory, custom_dir: Path, sample_pdf: Path,
+    ):
+        handler = _WatchHandler(test_settings, test_session_factory, asyncio.get_running_loop(), custom_dir)
+        target = custom_dir / "gut.pdf"
+        target.write_bytes(sample_pdf.read_bytes())
+        locked = AsyncMock(side_effect=OperationalError("INSERT", {}, Exception("database is locked")))
+        with patch("app.services.watch_folder_service.process_upload", locked):
+            handler.on_created(FileCreatedEvent(str(target)))
+            await _wait_for(lambda: _called(locked))
+            await asyncio.sleep(0.1)
+        assert target.exists() and not (custom_dir / REJECTED_DIRNAME).exists()
 
     async def test_files_in_subfolders_ignored(
         self, test_settings: Settings, test_session_factory, custom_dir: Path, sample_pdf: Path,

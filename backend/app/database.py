@@ -43,6 +43,10 @@ def configure_sqlite_engine(sync_engine: Engine, *, foreign_keys: bool = True) -
 
     @event.listens_for(sync_engine, "connect")
     def _sqlite_pragmas(dbapi_conn, _):  # noqa: ARG001
+        # SQLite-LIKE ignoriert Gross-/Kleinschreibung nur bei ASCII ("MÜLLER" != "Müller").
+        dbapi_conn.create_function(
+            "casefold", 1, lambda v: v.casefold() if isinstance(v, str) else v, deterministic=True,
+        )
         cursor = dbapi_conn.cursor()
         try:
             cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")

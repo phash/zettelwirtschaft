@@ -665,3 +665,50 @@ def test_connect_imap_passes_timeout():
     with patch.object(email_fetch_service.imaplib, "IMAP4_SSL", side_effect=server.connection) as ctor:
         _connect_imap(Acc(), "pw", 17)
     assert ctor.call_args.kwargs["timeout"] == 17
+
+
+async def test_transient_error_keeps_mail_in_inbox(account_id, test_session_factory, mail_settings):
+    """Platte voll/DB gesperrt: Mail bleibt ungelesen und klappt beim naechsten Abruf."""
+    server = FakeImapServer()
+    uid = server.add_message(_build_mime_email(attachments=[("r.pdf", PDF)], message_id="<disk@t>").as_bytes())
+
+    stats, _ = await _run(account_id, test_session_factory, mail_settings, server, side_effect=[OSError(28, "voll")])
+    assert stats["failed"] == 1 and await _records(test_session_factory, account_id) == []
+    assert server.folders["INBOX"][uid]["flags"] == set()
+    assert "erneut" in (await _account(test_session_factory, account_id)).last_error
+
+    stats, _ = await _run(account_id, test_session_factory, mail_settings, server)
+    assert stats["relevant"] == 1 and len(server.folders[TARGET]) == 1
+
+
+async def test_transient_error_gives_up_with_notification(account_id, test_session_factory, mail_settings):
+    server = FakeImapServer()
+    server.add_message(_build_mime_email(message_id="<disk2@t>").as_bytes())
+    for _ in range(email_fetch_service._MAX_TRANSIENT_ATTEMPTS):
+        await _run(account_id, test_session_factory, mail_settings, server, side_effect=[OSError(28, "voll")])
+    [record] = await _records(test_session_factory, account_id)
+    assert record.status == EmailStatus.FAILED and len(server.folders[TARGET]) == 1
+    async with test_session_factory() as session:
+        titles = (await session.execute(select(Notification.title))).scalars().all()
+    assert titles == ["E-Mail nicht verarbeitet"]
+
+
+async def test_partially_imported_mail_is_reported(account_id, test_session_factory, mail_settings):
+    server = FakeImapServer()
+    server.add_message(_build_mime_email(
+        attachments=[("agb.pdf", PDF), ("Rechnung.docx", b"PK")], message_id="<part@t>",
+    ).as_bytes())
+    stats, _ = await _run(account_id, test_session_factory, mail_settings, server)
+    assert stats["relevant"] == 1
+    [record] = await _records(test_session_factory, account_id)
+    assert "Rechnung.docx" in record.relevance_reason
+    async with test_session_factory() as session:
+        titles = (await session.execute(select(Notification.title))).scalars().all()
+    assert titles == ["E-Mail nur teilweise importiert"]
+
+
+def test_blank_text_part_falls_back_to_html():
+    msg = EmailMessage()
+    msg.set_content(" \n")
+    msg.add_alternative("<p>Ihre Rechnung über 12 EUR</p>", subtype="html")
+    assert "Ihre Rechnung" in email_fetch_service.parse_email_message(msg.as_bytes())["body"]

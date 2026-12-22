@@ -199,6 +199,8 @@ export interface ReviewQuestionResponse {
   answer?: string | null;
   field_affected?: string | null;
   suggested_answers?: string | null;  // Pipe-getrennt: "Rechnung|Quittung"
+  answer_mode: 'text' | 'confirm' | 'boolean';
+  target_field?: string | null;
   is_answered: boolean;
   priority: number;
   created_at: IsoDateTime;
@@ -342,7 +344,7 @@ export interface TaxYearSummary {
   year: number;
   total_documents: number;
   total_amount: number;
-  categories: { category: string; label: string; document_count: number; total_amount: number }[];
+  categories: { category: string; label: string; document_count: number; total_amount: number; in_total: boolean }[];
   non_eur_documents: NonEurDocument[];
   warnings: string[];
 }
@@ -534,11 +536,14 @@ export interface FieldChangeResponse {
   new: unknown;
   // Steuerjahr/Garantie bei geändertem Datum: Wert, falls das Datum abgelehnt wird
   without_new_date?: { new: unknown } | { unchanged: true } | null;
+  // true: Dokument hat einen Wert, die neue Analyse nicht (nicht vorausgewählt)
+  loses_value?: boolean;
 }
 
 export interface ProposalResponse {
   document_id: Id;
   document_title: string;
+  currency?: string | null;
   model: string;
   with_ocr: boolean;
   ocr_note: string | null;  // 'discarded_worse': neu erkannter Text war schlechter
@@ -550,6 +555,7 @@ export interface ProposalListResponse {
   items: ProposalResponse[];
   total: number;
   field_counts: Record<string, number>;
+  newest_created_at?: IsoDateTime | null;
 }
 
 export interface ApplyRequest {
