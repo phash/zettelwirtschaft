@@ -459,3 +459,21 @@ def test_truncate_keeps_total_from_the_middle():
     """#22: Rechnung mit AGB dahinter — die Summe steht in der Mitte."""
     text = "Position eins\n" * 180 + "Rechnungsbetrag 1.190,00 EUR\n" + "Es gelten unsere AGB\n" * 200
     assert "Rechnungsbetrag 1.190,00 EUR" in _truncate_text(text)
+
+
+def test_truncate_verknuepft_keine_fremden_zeilen():
+    mitte = "Summe:\n01.02.2026\nBetrag:\n\n12,00 EUR\nGesamtbetrag 15,00 €\n19,50 €\n"
+    text = "Kopf\n" * 500 + mitte + "AGB\n" * 600
+    gekuerzt = _truncate_text(text)
+    assert "Gesamtbetrag 15,00 €" in gekuerzt
+    for fremd in ("01.02.2026", "12,00 EUR", "19,50 €"):
+        assert fremd not in gekuerzt
+
+
+def test_truncate_begrenzt_auch_getrennte_betraege():
+    mitte = "".join(f"Gesamtbetrag:\n{n},00 EUR\n" for n in range(10, 24))
+    text = "Kopf\n" * 500 + mitte + "AGB\n" * 600
+    gekuerzt = _truncate_text(text)
+    assert gekuerzt.count("Gesamtbetrag:") == 12
+    assert "10,00 EUR" not in gekuerzt
+    assert "23,00 EUR" in gekuerzt

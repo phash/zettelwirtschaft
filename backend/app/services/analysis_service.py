@@ -506,6 +506,12 @@ _TOTAL_LINE_RE = re.compile(
     r"gesamt|summe|total|brutto|zu zahlen|zahlbetrag|rechnungsbetrag|endbetrag|betrag", re.IGNORECASE,
 )
 _MONEY_RE = re.compile(r"\d+[.,]\d{2}(?!\d)")
+_TOTAL_LABEL_RE = re.compile(
+    r"(?:gesamt(?:betrag|summe)?|summe|total|brutto|zu zahlen|zahlbetrag|rechnungsbetrag|endbetrag|betrag)\s*:?",
+    re.IGNORECASE,
+)
+_EURO_AMOUNT = r"-?\d+(?:[.\s]\d{3})*,\d{2}"
+_EURO_LINE_RE = re.compile(rf"(?:(?:€|EUR)\s*{_EURO_AMOUNT}|{_EURO_AMOUNT}\s*(?:€|EUR))", re.IGNORECASE)
 _MAX_TOTAL_LINES = 12
 _MAX_TOTAL_LINE_CHARS = 160
 
@@ -513,10 +519,18 @@ _MAX_TOTAL_LINE_CHARS = 160
 def _total_lines(middle: str) -> str:
     """Betragszeilen aus dem herausgekuerzten Mittelteil (die letzten zuerst
     behalten: die Endsumme folgt auf die Zwischensummen)."""
-    lines = [
-        line.strip()[:_MAX_TOTAL_LINE_CHARS] for line in middle.splitlines()
-        if _TOTAL_LINE_RE.search(line) and _MONEY_RE.search(line)
-    ]
+    lines = []
+    previous = ""
+    for raw in middle.splitlines():
+        line = raw.strip()
+        if _TOTAL_LINE_RE.search(line) and _MONEY_RE.search(line):
+            lines.append(line[:_MAX_TOTAL_LINE_CHARS])
+        # OCR kann Beschriftung und Wert einer Tabellenzeile trennen. Nur
+        # direkt benachbarte Zellen mit eindeutiger Währung zusammenhalten.
+        elif (len(previous) + 1 + len(line) <= _MAX_TOTAL_LINE_CHARS
+              and _TOTAL_LABEL_RE.fullmatch(previous) and _EURO_LINE_RE.fullmatch(line)):
+            lines.append(previous + "\n" + line)
+        previous = line
     return "\n".join(lines[-_MAX_TOTAL_LINES:])
 
 
