@@ -306,3 +306,16 @@ class TestReviewQuestionsForMissingValues:
     @pytest.mark.parametrize("raw", ["2.Juni 2025", "2025/06/02"])
     def test_more_date_formats(self, raw):
         assert _build_result({"document_date": raw}, 0.7).document_date == "2025-06-02"
+
+
+@pytest.mark.parametrize("zeilen", [
+    "Rechnungsbetrag:\n1.190,00 EUR",
+    "Zu zahlen\n€ 79,95",
+    "Gesamtsumme\n1\u202f234,56 €",
+])
+async def test_getrennter_gesamtbetrag_erreicht_den_prompt(test_settings, tmp_path, zeilen):
+    """#22: Tabellenzellen landen nach der Texterkennung oft in eigenen Zeilen."""
+    text = "Position eins\n" * 180 + zeilen + "\n" + "Es gelten unsere AGB\n" * 200
+    _, chat = await _run(test_settings, tmp_path, [_combined()], ocr=_ocr(text))
+    assert chat.await_count == 1
+    assert zeilen in chat.await_args.args[0]
